@@ -1,0 +1,719 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>eBay Watch — Instant Listing Monitor</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Plus Jakarta Sans', 'system-ui', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'monospace'],
+          },
+        },
+      },
+    };
+  </script>
+</head>
+<body class="bg-[#0B0F17] text-slate-100 font-sans antialiased min-h-screen">
+  <!-- Top Header -->
+  <header class="border-b border-slate-800 bg-[#0E131F]">
+    <div class="max-w-[1400px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-6">
+      <a href="/" class="text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0">
+        eBay Watch
+      </a>
+      <div class="flex items-center gap-4 text-xs text-slate-400">
+        <span id="headerPollInterval" class="font-mono tabular-nums">Interval: 20s</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- Top Status Bar -->
+  <section aria-label="Poller status metrics" class="border-b border-slate-800 bg-[#111827]">
+    <div class="max-w-[1400px] mx-auto px-4 sm:px-6 py-3 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4 text-xs">
+      <div class="flex flex-col gap-0.5">
+        <span class="text-slate-400">Poller Health</span>
+        <span id="statusHealth" class="font-semibold text-emerald-400">Connecting...</span>
+      </div>
+      <div class="flex flex-col gap-0.5">
+        <span class="text-slate-400">Active Watches</span>
+        <span id="statusWatches" class="font-mono tabular-nums font-semibold text-slate-100">0 / 0</span>
+      </div>
+      <div class="flex flex-col gap-0.5">
+        <span class="text-slate-400">Last Poll (UTC)</span>
+        <span id="statusLastPoll" class="font-mono tabular-nums font-semibold text-slate-100">—</span>
+      </div>
+      <div class="flex flex-col gap-0.5">
+        <span class="text-slate-400">24h eBay API Calls</span>
+        <div class="flex items-center gap-2">
+          <span id="statusApiCalls" class="font-mono tabular-nums font-semibold text-slate-100">0 / 5,000</span>
+        </div>
+      </div>
+      <div class="flex flex-col gap-0.5">
+        <span class="text-slate-400">Est. Daily API Calls</span>
+        <span id="statusEstDaily" class="font-mono tabular-nums font-semibold text-slate-100">0 / day</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- Toast Banner -->
+  <div id="toastContainer" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm"></div>
+
+  <!-- Main Workspace -->
+  <main class="max-w-[1400px] mx-auto px-4 sm:px-6 py-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+    <!-- Left Column: Watch Builder & Live Preview -->
+    <div class="lg:col-span-7 flex flex-col gap-6">
+      <section class="bg-[#111827] border border-slate-800 rounded-xl p-5 sm:p-6">
+        <div class="flex items-center justify-between gap-4 pb-4 border-b border-slate-800">
+          <div>
+            <h1 id="formTitle" class="text-lg font-semibold text-white">Create Watch</h1>
+            <p class="text-xs text-slate-400 mt-0.5">Configure Browse API filters, preview live listings, and push instant ntfy alerts.</p>
+          </div>
+          <button
+            id="cancelEditBtn"
+            type="button"
+            class="hidden px-3 py-1.5 text-xs font-medium text-slate-300 border border-slate-700 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap"
+          >
+            Cancel Edit
+          </button>
+        </div>
+
+        <form id="watchForm" class="mt-5 space-y-4" novalidate>
+          <input type="hidden" id="watchId" value="" />
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label for="watchName" class="block text-xs font-medium text-slate-300 mb-1.5">Watch Name</label>
+              <input
+                id="watchName"
+                name="name"
+                type="text"
+                required
+                placeholder="e.g. RTX 3090 Deal Hunter"
+                class="w-full px-3 py-2 text-sm bg-[#0B0F17] border border-slate-700 rounded-lg text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
+              />
+            </div>
+
+            <div>
+              <label for="marketplaceId" class="block text-xs font-medium text-slate-300 mb-1.5">eBay Region / Marketplace</label>
+              <select
+                id="marketplaceId"
+                name="marketplace_id"
+                class="w-full px-3 py-2 text-sm bg-[#0B0F17] border border-slate-700 rounded-lg text-slate-100 focus:outline-none focus:border-sky-500"
+              ></select>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div class="sm:col-span-2">
+              <label for="watchQuery" class="block text-xs font-medium text-slate-300 mb-1.5">Search Query</label>
+              <input
+                id="watchQuery"
+                name="query"
+                type="text"
+                placeholder="e.g. RTX 3090"
+                class="w-full px-3 py-2 text-sm bg-[#0B0F17] border border-slate-700 rounded-lg text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
+              />
+            </div>
+
+            <div>
+              <label for="ntfyTopic" class="block text-xs font-medium text-slate-300 mb-1.5">ntfy Topic</label>
+              <input
+                id="ntfyTopic"
+                name="ntfy_topic"
+                type="text"
+                required
+                placeholder="e.g. ebay-gpus"
+                class="w-full px-3 py-2 text-sm font-mono bg-[#0B0F17] border border-slate-700 rounded-lg text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
+              />
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div>
+              <label for="minPrice" class="block text-xs font-medium text-slate-300 mb-1.5">
+                Min Price (<span id="minPriceCurrency">£</span>)
+              </label>
+              <input
+                id="minPrice"
+                name="min_price"
+                type="number"
+                step="0.01"
+                min="0"
+                placeholder="0"
+                class="w-full px-3 py-2 text-sm font-mono tabular-nums bg-[#0B0F17] border border-slate-700 rounded-lg text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
+              />
+            </div>
+
+            <div>
+              <label for="maxPrice" class="block text-xs font-medium text-slate-300 mb-1.5">
+                Max Price (<span id="maxPriceCurrency">£</span>)
+              </label>
+              <input
+                id="maxPrice"
+                name="max_price"
+                type="number"
+                step="0.01"
+                min="0"
+                placeholder="650"
+                class="w-full px-3 py-2 text-sm font-mono tabular-nums bg-[#0B0F17] border border-slate-700 rounded-lg text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
+              />
+            </div>
+
+            <div>
+              <label for="categoryIds" class="block text-xs font-medium text-slate-300 mb-1.5">Category IDs</label>
+              <input
+                id="categoryIds"
+                name="category_ids"
+                type="text"
+                placeholder="e.g. 27386"
+                class="w-full px-3 py-2 text-sm font-mono bg-[#0B0F17] border border-slate-700 rounded-lg text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
+              />
+            </div>
+
+            <div>
+              <label for="conditionIds" class="block text-xs font-medium text-slate-300 mb-1.5">Condition IDs</label>
+              <input
+                id="conditionIds"
+                name="condition_ids"
+                type="text"
+                placeholder="e.g. 1000,3000"
+                class="w-full px-3 py-2 text-sm font-mono bg-[#0B0F17] border border-slate-700 rounded-lg text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
+              />
+            </div>
+          </div>
+
+          <fieldset>
+            <legend class="block text-xs font-medium text-slate-300 mb-2">Buying Options</legend>
+            <div class="flex flex-wrap items-center gap-5 text-sm text-slate-200">
+              <label class="inline-flex items-center gap-2 cursor-pointer">
+                <input id="optFixedPrice" type="checkbox" value="FIXED_PRICE" checked class="w-4 h-4 rounded border-slate-600 bg-[#0B0F17] text-sky-500 focus:ring-sky-500" />
+                <span>Buy It Now (FIXED_PRICE)</span>
+              </label>
+              <label class="inline-flex items-center gap-2 cursor-pointer">
+                <input id="optAuction" type="checkbox" value="AUCTION" class="w-4 h-4 rounded border-slate-600 bg-[#0B0F17] text-sky-500 focus:ring-sky-500" />
+                <span>Auction (AUCTION)</span>
+              </label>
+            </div>
+          </fieldset>
+
+          <!-- Collapsible Hidden Gem & Typo Hunter Section -->
+          <div class="border border-slate-800 rounded-lg bg-[#0E1422]">
+            <button
+              id="hiddenGemToggle"
+              type="button"
+              aria-expanded="false"
+              aria-controls="hiddenGemPanel"
+              class="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-slate-800/40 transition-colors rounded-lg"
+            >
+              <div>
+                <span class="text-sm font-semibold text-amber-300">Hidden Gem &amp; Typo Hunter</span>
+                <span class="block text-xs text-slate-400 mt-0.5">Typo OR-queries, custom MPN aliases, keyword-less aspect filters &amp; local excludes</span>
+              </div>
+              <span id="hiddenGemChevron" class="text-xs font-mono text-slate-400">Expand</span>
+            </button>
+
+            <div id="hiddenGemPanel" class="hidden px-4 pb-4 pt-2 border-t border-slate-800 space-y-4">
+              <label class="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  id="enableTypoSearch"
+                  type="checkbox"
+                  class="mt-0.5 w-4 h-4 rounded border-slate-600 bg-[#0B0F17] text-amber-500 focus:ring-amber-500"
+                />
+                <span class="text-sm text-slate-200">
+                  Auto-generate Typos &amp; Spacing Variants
+                  <span class="block text-xs text-slate-400">Generates spacing/concatenation, OCR swaps, and fat-finger typos combined into 1 Browse API OR call.</span>
+                </span>
+              </label>
+
+              <div>
+                <label for="aliases" class="block text-xs font-medium text-slate-300 mb-1.5">Custom Aliases / MPNs</label>
+                <input
+                  id="aliases"
+                  name="aliases"
+                  type="text"
+                  placeholder="e.g. GA102, 24GB GDDR6X, GV-N3090"
+                  class="w-full px-3 py-2 text-sm font-mono bg-[#0B0F17] border border-slate-700 rounded-lg text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500"
+                />
+              </div>
+
+              <div>
+                <label for="aspectFilter" class="block text-xs font-medium text-slate-300 mb-1.5">Aspect Filter (Keyword-less Category Search)</label>
+                <input
+                  id="aspectFilter"
+                  name="aspect_filter"
+                  type="text"
+                  placeholder="e.g. Memory Size:{24 GB},Chipset Manufacturer:{NVIDIA}"
+                  class="w-full px-3 py-2 text-sm font-mono bg-[#0B0F17] border border-slate-700 rounded-lg text-slate-100 placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+                />
+                <p class="text-xs text-slate-400 mt-1">Requires Category IDs above. Runs an extra keyword-less Browse API query to catch unnamed listings.</p>
+              </div>
+
+              <div>
+                <label for="excludeKeywords" class="block text-xs font-medium text-slate-300 mb-1.5">Exclude Keywords</label>
+                <input
+                  id="excludeKeywords"
+                  name="exclude_keywords"
+                  type="text"
+                  placeholder="e.g. box only, waterblock, faulty, spares"
+                  class="w-full px-3 py-2 text-sm bg-[#0B0F17] border border-slate-700 rounded-lg text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
+                />
+              </div>
+            </div>
+          </div>
+
+          <p id="formError" class="hidden text-xs text-rose-400 font-medium"></p>
+
+          <div class="flex flex-wrap items-center justify-end gap-3 pt-2">
+            <button
+              id="previewBtn"
+              type="button"
+              class="px-4 py-2 text-sm font-medium rounded-lg border border-slate-700 text-slate-100 hover:bg-slate-800 transition-colors whitespace-nowrap"
+            >
+              Preview Results
+            </button>
+            <button
+              id="saveWatchBtn"
+              type="submit"
+              class="px-5 py-2 text-sm font-semibold rounded-lg bg-sky-600 hover:bg-sky-500 text-white transition-colors whitespace-nowrap"
+            >
+              Save Watch
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Live Search Preview Panel -->
+      <section class="bg-[#111827] border border-slate-800 rounded-xl p-5 sm:p-6">
+        <div class="flex items-center justify-between gap-4 pb-3 border-b border-slate-800">
+          <div>
+            <h2 class="text-base font-semibold text-white">Live Search Preview</h2>
+            <p class="text-xs text-slate-400 mt-0.5">Inspect Browse API results and generated typo OR-queries without writing to SQLite or sending notifications.</p>
+          </div>
+          <span id="previewMeta" class="text-xs font-mono tabular-nums text-slate-400"></span>
+        </div>
+
+        <div id="generatedQueryBox" class="hidden mt-4 p-3 rounded-lg bg-[#0B0F17] border border-slate-800">
+          <div class="text-xs text-slate-400 mb-1">Generated eBay Typo/Alias <code class="font-mono text-amber-300">q</code> String</div>
+          <code id="generatedQueryText" class="block text-xs font-mono text-amber-200 break-all"></code>
+        </div>
+
+        <div id="previewResults" class="mt-4 space-y-3">
+          <p class="text-sm text-slate-400 py-6 text-center">Click <strong class="text-slate-200">Preview Results</strong> above to test your filters against live eBay listings.</p>
+        </div>
+      </section>
+    </div>
+
+    <!-- Right Column: Active Watches List -->
+    <aside class="lg:col-span-5 bg-[#111827] border border-slate-800 rounded-xl p-5 sm:p-6">
+      <div class="flex items-center justify-between gap-4 pb-4 border-b border-slate-800">
+        <div>
+          <h2 class="text-base font-semibold text-white">Saved Watches</h2>
+          <p class="text-xs text-slate-400 mt-0.5">First poll seeds seen items silently to prevent initial alert floods.</p>
+        </div>
+        <button
+          id="refreshBtn"
+          type="button"
+          class="px-3 py-1.5 text-xs font-medium text-slate-300 border border-slate-700 rounded-lg hover:bg-slate-800 transition-colors"
+        >
+          Refresh
+        </button>
+      </div>
+
+      <div id="watchesList" class="mt-4 divide-y divide-slate-800">
+        <p class="text-sm text-slate-400 py-8 text-center">Loading watches...</p>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    const state = {
+      marketplaces: [],
+      marketplaceMap: {},
+      watches: [],
+      editingId: null,
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function safeUrl(url) {
+      if (!url) return '';
+      try {
+        const parsed = new URL(url);
+        return (parsed.protocol === 'https:' || parsed.protocol === 'http:') ? parsed.href : '';
+      } catch {
+        return '';
+      }
+    }
+
+    function showToast(message, tone = 'info') {
+      const el = document.createElement('div');
+      const toneClass = tone === 'error'
+        ? 'bg-rose-950/95 border-rose-700 text-rose-100'
+        : tone === 'success'
+        ? 'bg-emerald-950/95 border-emerald-700 text-emerald-100'
+        : 'bg-slate-900/95 border-slate-700 text-slate-100';
+      el.className = `px-4 py-2.5 rounded-lg border text-xs font-medium shadow-lg ${toneClass}`;
+      el.textContent = message;
+      $('toastContainer').appendChild(el);
+      setTimeout(() => el.remove(), 4000);
+    }
+
+    function updateCurrencyLabels() {
+      const mpId = $('marketplaceId').value || 'EBAY_GB';
+      const mp = state.marketplaceMap[mpId] || { symbol: '£', currency: 'GBP' };
+      $('minPriceCurrency').textContent = `${mp.symbol} ${mp.currency}`;
+      $('maxPriceCurrency').textContent = `${mp.symbol} ${mp.currency}`;
+    }
+
+    function getSelectedBuyingOptions() {
+      const opts = [];
+      if ($('optFixedPrice').checked) opts.push('FIXED_PRICE');
+      if ($('optAuction').checked) opts.push('AUCTION');
+      return opts.join(',');
+    }
+
+    function collectFormPayload() {
+      const minVal = $('minPrice').value.trim();
+      const maxVal = $('maxPrice').value.trim();
+      return {
+        name: $('watchName').value.trim(),
+        query: $('watchQuery').value.trim(),
+        marketplace_id: $('marketplaceId').value || 'EBAY_GB',
+        category_ids: $('categoryIds').value.trim(),
+        min_price: minVal === '' ? null : Number(minVal),
+        max_price: maxVal === '' ? null : Number(maxVal),
+        buying_options: getSelectedBuyingOptions(),
+        condition_ids: $('conditionIds').value.trim(),
+        enable_typo_search: $('enableTypoSearch').checked,
+        aliases: $('aliases').value.trim(),
+        aspect_filter: $('aspectFilter').value.trim(),
+        exclude_keywords: $('excludeKeywords').value.trim(),
+        ntfy_topic: $('ntfyTopic').value.trim(),
+      };
+    }
+
+    function resetForm() {
+      state.editingId = null;
+      $('watchForm').reset();
+      $('watchId').value = '';
+      $('marketplaceId').value = 'EBAY_GB';
+      $('optFixedPrice').checked = true;
+      $('optAuction').checked = false;
+      $('formTitle').textContent = 'Create Watch';
+      $('saveWatchBtn').textContent = 'Save Watch';
+      $('cancelEditBtn').classList.add('hidden');
+      $('formError').classList.add('hidden');
+      updateCurrencyLabels();
+    }
+
+    function populateFormForEdit(watch) {
+      state.editingId = watch.id;
+      $('watchId').value = String(watch.id);
+      $('watchName').value = watch.name || '';
+      $('watchQuery').value = watch.query || '';
+      $('marketplaceId').value = watch.marketplace_id || 'EBAY_GB';
+      $('categoryIds').value = watch.category_ids || '';
+      $('minPrice').value = watch.min_price ?? '';
+      $('maxPrice').value = watch.max_price ?? '';
+      $('conditionIds').value = watch.condition_ids || '';
+      $('ntfyTopic').value = watch.ntfy_topic || '';
+      const opts = (watch.buying_options || '').split(',').map((s) => s.trim());
+      $('optFixedPrice').checked = opts.includes('FIXED_PRICE');
+      $('optAuction').checked = opts.includes('AUCTION');
+      $('enableTypoSearch').checked = Boolean(watch.enable_typo_search);
+      $('aliases').value = watch.aliases || '';
+      $('aspectFilter').value = watch.aspect_filter || '';
+      $('excludeKeywords').value = watch.exclude_keywords || '';
+
+      if (watch.enable_typo_search || watch.aliases || watch.aspect_filter || watch.exclude_keywords) {
+        $('hiddenGemPanel').classList.remove('hidden');
+        $('hiddenGemToggle').setAttribute('aria-expanded', 'true');
+        $('hiddenGemChevron').textContent = 'Collapse';
+      }
+
+      $('formTitle').textContent = `Edit Watch #${watch.id}`;
+      $('saveWatchBtn').textContent = 'Update Watch';
+      $('cancelEditBtn').classList.remove('hidden');
+      $('formError').classList.add('hidden');
+      updateCurrencyLabels();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    function sourceBadgeHtml(source) {
+      if (source === 'Typo/Alias') {
+        return '<span class="text-xs font-semibold text-amber-300">Typo/Alias</span>';
+      }
+      if (source === 'Hidden/Aspect') {
+        return '<span class="text-xs font-semibold text-emerald-300">Hidden/Aspect</span>';
+      }
+      return '<span class="text-xs font-semibold text-sky-300">Normal</span>';
+    }
+
+    function renderPreview(data) {
+      const items = data.items || [];
+      const excluded = data.excluded_count || 0;
+      $('previewMeta').textContent = `${items.length} shown · ${excluded} excluded`;
+
+      if (data.generated_typo_query) {
+        $('generatedQueryBox').classList.remove('hidden');
+        $('generatedQueryText').textContent = data.generated_typo_query;
+      } else {
+        $('generatedQueryBox').classList.add('hidden');
+      }
+
+      if (!items.length) {
+        $('previewResults').innerHTML = '<p class="text-sm text-slate-400 py-6 text-center">No listings matched these filters.</p>';
+        return;
+      }
+
+      const mpId = $('marketplaceId').value || 'EBAY_GB';
+      const fallbackSymbol = (state.marketplaceMap[mpId] || {}).symbol || '';
+
+      $('previewResults').innerHTML = items.map((item) => {
+        const href = safeUrl(item.itemWebUrl) || '#';
+        const thumb = safeUrl(item.thumbnail);
+        const symbol = Object.values(state.marketplaceMap).find((m) => m.currency === item.currency)?.symbol || fallbackSymbol;
+        const priceStr = item.price ? `${symbol}${item.price} ${item.currency}` : 'Price N/A';
+        const optionsText = (item.buyingOptions || []).join(' / ') || 'Listing';
+        const thumbHtml = thumb
+          ? `<img src="${escapeHtml(thumb)}" alt="" referrerpolicy="no-referrer" class="w-16 h-16 rounded-lg object-cover bg-slate-900 shrink-0" onerror="this.style.display='none'" />`
+          : `<div class="w-16 h-16 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-center text-[10px] font-mono text-slate-500 shrink-0">NO IMG</div>`;
+
+        return `
+          <article class="flex gap-3.5 p-3 rounded-lg bg-[#0B0F17] border border-slate-800 hover:border-slate-700 transition-colors">
+            ${thumbHtml}
+            <div class="min-w-0 flex-1">
+              <div class="flex items-start justify-between gap-3">
+                <a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" class="text-sm font-medium text-slate-100 hover:text-sky-400 line-clamp-2">
+                  ${escapeHtml(item.title)}
+                </a>
+                <span class="font-mono tabular-nums text-sm font-semibold text-white whitespace-nowrap">${escapeHtml(priceStr)}</span>
+              </div>
+              <div class="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-400">
+                ${sourceBadgeHtml(item.match_source)}
+                <span aria-hidden="true">·</span>
+                <span>${escapeHtml(optionsText)}</span>
+                ${item.condition ? `<span aria-hidden="true">·</span><span>${escapeHtml(item.condition)}</span>` : ''}
+              </div>
+            </div>
+          </article>
+        `;
+      }).join('');
+    }
+
+    function renderWatches() {
+      if (!state.watches.length) {
+        $('watchesList').innerHTML = '<p class="text-sm text-slate-400 py-8 text-center">No watches configured yet. Create your first watch on the left.</p>';
+        return;
+      }
+
+      $('watchesList').innerHTML = state.watches.map((w) => {
+        const mp = state.marketplaceMap[w.marketplace_id] || { symbol: '£', currency: 'GBP' };
+        const hasHidden = Boolean(w.enable_typo_search || w.aliases || w.aspect_filter);
+        const priceRange = (w.min_price != null || w.max_price != null)
+          ? `${w.min_price != null ? mp.symbol + w.min_price : 'Any'} – ${w.max_price != null ? mp.symbol + w.max_price : 'Any'}`
+          : 'Any price';
+
+        return `
+          <div class="py-4 first:pt-1 last:pb-1">
+            <div class="flex items-start justify-between gap-3">
+              <div class="min-w-0">
+                <div class="flex items-center gap-2">
+                  <h3 class="text-sm font-semibold text-white truncate">${escapeHtml(w.name)}</h3>
+                  <span class="text-xs font-mono text-slate-400">${escapeHtml(w.marketplace_id)}</span>
+                </div>
+                <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-400">
+                  <span class="${w.enabled ? 'text-emerald-400 font-medium' : 'text-slate-500'}">${w.enabled ? 'Active' : 'Paused'}</span>
+                  <span aria-hidden="true">·</span>
+                  <span class="font-mono tabular-nums">${escapeHtml(priceRange)}</span>
+                  <span aria-hidden="true">·</span>
+                  <span class="font-mono">ntfy/${escapeHtml(w.ntfy_topic)}</span>
+                  ${hasHidden ? '<span aria-hidden="true">·</span><span class="text-amber-300 font-medium">Typo/Hidden</span>' : ''}
+                </div>
+                ${w.query ? `<div class="mt-1 text-xs font-mono text-slate-300 truncate">q: ${escapeHtml(w.query)}</div>` : ''}
+              </div>
+            </div>
+            <div class="mt-3 flex flex-wrap items-center gap-2">
+              <button type="button" data-action="edit" data-id="${w.id}" class="px-2.5 py-1 text-xs font-medium rounded-md border border-slate-700 text-slate-200 hover:bg-slate-800">Edit</button>
+              <button type="button" data-action="toggle" data-id="${w.id}" class="px-2.5 py-1 text-xs font-medium rounded-md border border-slate-700 text-slate-200 hover:bg-slate-800">${w.enabled ? 'Pause' : 'Resume'}</button>
+              <button type="button" data-action="test" data-id="${w.id}" class="px-2.5 py-1 text-xs font-medium rounded-md border border-slate-700 text-sky-300 hover:bg-slate-800">Test Push</button>
+              <button type="button" data-action="delete" data-id="${w.id}" class="px-2.5 py-1 text-xs font-medium rounded-md border border-rose-900/70 text-rose-300 hover:bg-rose-950/60">Delete</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function fetchStatus() {
+      try {
+        const res = await fetch('/api/status');
+        if (!res.ok) return;
+        const s = await res.json();
+        $('headerPollInterval').textContent = `Interval: ${s.poll_interval_seconds}s`;
+        $('statusHealth').textContent = s.poller_running ? 'Running' : 'Stopped';
+        $('statusHealth').className = s.poller_running ? 'font-semibold text-emerald-400' : 'font-semibold text-rose-400';
+        $('statusWatches').textContent = `${s.active_watches} / ${s.total_watches}`;
+        $('statusLastPoll').textContent = s.last_poll_at ? s.last_poll_at.replace('T', ' ').replace('Z', '') : 'Waiting...';
+        $('statusApiCalls').textContent = `${Number(s.api_calls_24h).toLocaleString()} / ${Number(s.api_daily_limit).toLocaleString()}`;
+        $('statusEstDaily').textContent = `${Number(s.estimated_daily_calls).toLocaleString()} / day`;
+        $('statusEstDaily').className = s.estimated_daily_calls > s.api_daily_limit
+          ? 'font-mono tabular-nums font-semibold text-amber-400'
+          : 'font-mono tabular-nums font-semibold text-slate-100';
+      } catch (err) {
+        $('statusHealth').textContent = 'Offline';
+        $('statusHealth').className = 'font-semibold text-rose-400';
+      }
+    }
+
+    async function fetchWatches() {
+      const res = await fetch('/api/watches');
+      state.watches = await res.json();
+      renderWatches();
+    }
+
+    async function loadMarketplaces() {
+      const res = await fetch('/api/marketplaces');
+      state.marketplaces = await res.json();
+      state.marketplaceMap = {};
+      $('marketplaceId').innerHTML = state.marketplaces.map((m) => {
+        state.marketplaceMap[m.id] = m;
+        return `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)} — ${escapeHtml(m.currency)} (${escapeHtml(m.symbol)})</option>`;
+      }).join('');
+      $('marketplaceId').value = 'EBAY_GB';
+      updateCurrencyLabels();
+    }
+
+    $('marketplaceId').addEventListener('change', updateCurrencyLabels);
+
+    $('hiddenGemToggle').addEventListener('click', () => {
+      const panel = $('hiddenGemPanel');
+      const isHidden = panel.classList.toggle('hidden');
+      $('hiddenGemToggle').setAttribute('aria-expanded', String(!isHidden));
+      $('hiddenGemChevron').textContent = isHidden ? 'Expand' : 'Collapse';
+    });
+
+    $('cancelEditBtn').addEventListener('click', resetForm);
+    $('refreshBtn').addEventListener('click', () => { fetchWatches(); fetchStatus(); });
+
+    $('previewBtn').addEventListener('click', async () => {
+      $('formError').classList.add('hidden');
+      const payload = collectFormPayload();
+      $('previewBtn').disabled = true;
+      $('previewBtn').textContent = 'Searching...';
+      try {
+        const res = await fetch('/api/preview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          const msg = Array.isArray(data.detail) ? data.detail[0]?.msg : data.detail;
+          throw new Error(msg || 'Preview request failed');
+        }
+        renderPreview(data);
+        fetchStatus();
+      } catch (err) {
+        $('formError').textContent = err.message;
+        $('formError').classList.remove('hidden');
+      } finally {
+        $('previewBtn').disabled = false;
+        $('previewBtn').textContent = 'Preview Results';
+      }
+    });
+
+    $('watchForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      $('formError').classList.add('hidden');
+      const payload = collectFormPayload();
+      const isEdit = state.editingId !== null;
+      const url = isEdit ? `/api/watches/${state.editingId}` : '/api/watches';
+      const method = isEdit ? 'PUT' : 'POST';
+
+      try {
+        const res = await fetch(url, {
+          method,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          const msg = Array.isArray(data.detail) ? data.detail[0]?.msg : data.detail;
+          throw new Error(msg || 'Failed to save watch');
+        }
+        showToast(isEdit ? 'Watch updated.' : 'Watch saved. First poll will seed silently.', 'success');
+        resetForm();
+        await Promise.all([fetchWatches(), fetchStatus()]);
+      } catch (err) {
+        $('formError').textContent = err.message;
+        $('formError').classList.remove('hidden');
+      }
+    });
+
+    $('watchesList').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-action]');
+      if (!btn) return;
+      const id = Number(btn.dataset.id);
+      const action = btn.dataset.action;
+      const watch = state.watches.find((w) => w.id === id);
+      if (!watch) return;
+
+      if (action === 'edit') {
+        populateFormForEdit(watch);
+      } else if (action === 'toggle') {
+        const res = await fetch(`/api/watches/${id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: !watch.enabled }),
+        });
+        if (res.ok) {
+          showToast(watch.enabled ? `Paused "${watch.name}".` : `Resumed "${watch.name}".`, 'info');
+          await Promise.all([fetchWatches(), fetchStatus()]);
+        }
+      } else if (action === 'test') {
+        const res = await fetch('/api/test-notify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ntfy_topic: watch.ntfy_topic, watch_name: watch.name }),
+        });
+        if (res.ok) {
+          showToast(`Test push sent to ntfy/${watch.ntfy_topic}.`, 'success');
+        } else {
+          const err = await res.json().catch(() => ({}));
+          showToast(err.detail || 'Test push failed.', 'error');
+        }
+      } else if (action === 'delete') {
+        const res = await fetch(`/api/watches/${id}`, { method: 'DELETE' });
+        if (res.ok) {
+          if (state.editingId === id) resetForm();
+          showToast(`Deleted "${watch.name}".`, 'info');
+          await Promise.all([fetchWatches(), fetchStatus()]);
+        }
+      }
+    });
+
+    (async function init() {
+      await loadMarketplaces();
+      await Promise.all([fetchWatches(), fetchStatus()]);
+      setInterval(fetchStatus, 10000);
+    })();
+  </script>
+</body>
+</html>

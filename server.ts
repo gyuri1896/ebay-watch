@@ -1,0 +1,515 @@
+import 'dotenv/config';
+import express, { type Request, type Response } from 'express';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  DAILY_API_LIMIT,
+  estimateDailyApiCalls,
+  getMarketplace,
+  MARKETPLACES,
+  type WatchConfig,
+} from './src/lib/ebayEngine.ts';
+import { WatchDatabase, type WatchInput } from './server/db.ts';
+import {
+  EbayCredentialsMissingError,
+  LiveEbayBrowseClient,
+  type LiveSearchParams,
+} from './server/ebayClient.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const POLL_INTERVAL_SECONDS = Math.max(5, Number(process.env.POLL_INTERVAL_SECONDS || 20));
+const TOPIC_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
+const ALLOWED_MARKETPLACES = new Set(MARKETPLACES.map((m) => m.id));
+const ALLOWED_BUYING_OPTIONS = new Set(['FIXED_PRICE', 'AUCTION', 'BEST_OFFER']);
+
+const db = new WatchDatabase();
+const ebayClient = new LiveEbayBrowseClient();
+
+const pollerState = {
+  running: false,
+  lastPollAt: null as string | null,
+  lastError: null as string | null,
+  lastPruneMs: 0,
+};
+
+function utcNowIso(): string {
+  return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+function sanitizeHeader(value: string, maxLen = 240): string {
+  return value.replace(/[\r\n\x00-\x1f\x7f]+/g, ' ').trim().slice(0, maxLen);
+}
+
+function safeHttpUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return sanitizeHeader(parsed.toString(), 1024);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function resolveNtfyBaseUrl(): string | null {
+  const internal = (process.env.NTFY_INTERNAL_URL || '').trim();
+  const base = (process.env.NTFY_BASE_URL || '').trim();
+  const candidate = internal && internal !== 'http://ntfy:80' ? internal : base || internal;
+  if (!candidate || candidate.includes('yourdomain.com')) return null;
+  const validated = safeHttpUrl(candidate);
+  return validated ? validated.replace(/\/+$/, '') : null;
+}
+
+async function sendNtfyAlert(params: {
+  topic: string;
+  title: string;
+  body: string;
+  clickUrl?: string;
+  attachUrl?: string;
+  priority?: string;
+}): Promise<void> {
+  if (!TOPIC_REGEX.test(params.topic)) {
+    throw new Error('Invalid ntfy topic.');
+  }
+  const baseUrl = resolveNtfyBaseUrl();
+  if (!baseUrl) {
+    throw new Error(
+      'ntfy server URL is not configured. Set NTFY_BASE_URL (or NTFY_INTERNAL_URL) and NTFY_TOKEN in Settings → Secrets.'
+    );
+  }
+
+  const headers: Record<string, string> = {
+    Title: sanitizeHeader(params.title, 200),
+    Priority: sanitizeHeader(params.priority || '4', 10),
+  };
+
+  const token = (process.env.NTFY_TOKEN || '').trim();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const safeClick = safeHttpUrl(params.clickUrl);
+  if (safeClick) headers.Click = safeClick;
+
+  const safeAttach = safeHttpUrl(params.attachUrl);
+  if (safeAttach) headers.Attach = safeAttach;
+
+  const resp = await fetch(`${baseUrl}/${params.topic}`, {
+    method: 'POST',
+    headers,
+    body: params.body,
+    signal: AbortSignal.timeout(10_000),
+  });
+
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => '');
+    throw new Error(`ntfy returned HTTP ${resp.status}${text ? `: ${text.slice(0, 120)}` : ''}`);
+  }
+}
+
+function parsePriceField(val: unknown, label: string): number | null {
+  if (val === undefined || val === null || val === '') return null;
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 0) {
+    throw new Error(`${label} must be a non-negative number.`);
+  }
+  return num;
+}
+
+function normalizeBuyingOptions(raw: unknown): string {
+  if (raw === undefined || raw === null) return 'FIXED_PRICE';
+  const list = Array.isArray(raw)
+    ? raw.map(String)
+    : String(raw)
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+  const cleaned: string[] = [];
+  for (const item of list) {
+    const up = item.toUpperCase();
+    if (!ALLOWED_BUYING_OPTIONS.has(up)) {
+      throw new Error(`Invalid buying option: ${item}`);
+    }
+    if (!cleaned.includes(up)) cleaned.push(up);
+  }
+  return cleaned.join(',');
+}
+
+function parseWatchPayload(body: Record<string, unknown>, requireSaveFields: boolean): WatchInput {
+  const name = String(body.name ?? '').trim();
+  const query = String(body.query ?? '').trim();
+  const marketplaceId = String(body.marketplace_id ?? 'EBAY_GB').trim().toUpperCase();
+  const categoryIds = String(body.category_ids ?? '').trim();
+  const minPrice = parsePriceField(body.min_price, 'min_price');
+  const maxPrice = parsePriceField(body.max_price, 'max_price');
+  const buyingOptions = normalizeBuyingOptions(body.buying_options);
+  const conditionIds = String(body.condition_ids ?? '').trim();
+  const enableTypoSearch = Boolean(body.enable_typo_search);
+  const aliases = String(body.aliases ?? '').trim();
+  const aspectFilter = String(body.aspect_filter ?? '').trim();
+  const excludeKeywords = String(body.exclude_keywords ?? '').trim();
+  const ntfyTopic = String(body.ntfy_topic ?? '').trim();
+  const enabled = body.enabled === undefined ? true : Boolean(body.enabled);
+
+  if (!ALLOWED_MARKETPLACES.has(marketplaceId)) {
+    throw new Error(`Unsupported marketplace_id: ${marketplaceId}`);
+  }
+  if (minPrice !== null && maxPrice !== null && minPrice > maxPrice) {
+    throw new Error('min_price cannot exceed max_price.');
+  }
+  if (requireSaveFields) {
+    if (!name || name.length > 120) {
+      throw new Error('Watch Name is required (max 120 characters).');
+    }
+    if (!TOPIC_REGEX.test(ntfyTopic)) {
+      throw new Error(
+        'ntfy_topic must be 1-64 characters using only letters, numbers, hyphens, or underscores.'
+      );
+    }
+  }
+  const hasKeyword = Boolean(query || aliases);
+  const hasAspect = Boolean(categoryIds && aspectFilter);
+  if (!hasKeyword && !hasAspect) {
+    throw new Error('Provide a search query, custom aliases, or both category_ids and aspect_filter.');
+  }
+  if (aspectFilter && !categoryIds) {
+    throw new Error('aspect_filter requires category_ids.');
+  }
+
+  return {
+    name,
+    query,
+    marketplace_id: marketplaceId,
+    category_ids: categoryIds,
+    min_price: minPrice,
+    max_price: maxPrice,
+    buying_options: buyingOptions,
+    condition_ids: conditionIds,
+    enable_typo_search: enableTypoSearch,
+    aliases,
+    aspect_filter: aspectFilter,
+    exclude_keywords: excludeKeywords,
+    ntfy_topic: ntfyTopic,
+    enabled,
+  };
+}
+
+async function pollSingleWatch(watch: WatchConfig): Promise<void> {
+  const result = await ebayClient.searchWatch(watch, 20);
+  const items = result.items;
+  const itemIds = items.map((i) => i.itemId).filter(Boolean);
+
+  if (!watch.seeded) {
+    db.recordSeenItems(watch.id, itemIds);
+    db.markWatchSeeded(watch.id);
+    console.info(
+      JSON.stringify({
+        event: 'watch_seeded',
+        watch_id: watch.id,
+        name: watch.name,
+        seeded_items: itemIds.length,
+      })
+    );
+    return;
+  }
+
+  const seen = db.getSeenItemIds(watch.id);
+  const newItems = items.filter((item) => item.itemId && !seen.has(item.itemId));
+  if (newItems.length === 0) return;
+
+  db.recordSeenItems(
+    watch.id,
+    newItems.map((i) => i.itemId)
+  );
+
+  const mp = getMarketplace(watch.marketplace_id);
+  for (const item of newItems) {
+    const priceLabel =
+      item.price !== null ? `${item.symbol || mp.symbol}${item.price}` : 'Price N/A';
+    const title = `[${item.match_source}] ${watch.name} - ${priceLabel}`;
+    const opts = item.buyingOptions.join(', ') || 'Listing';
+    const cond = item.condition ? ` | ${item.condition}` : '';
+    const body = `${item.title}\n${opts}${cond} (${watch.marketplace_id})`;
+
+    try {
+      await sendNtfyAlert({
+        topic: watch.ntfy_topic,
+        title,
+        body,
+        clickUrl: item.itemWebUrl,
+        attachUrl: item.thumbnail || undefined,
+        priority: '4',
+      });
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          event: 'ntfy_delivery_error',
+          watch_id: watch.id,
+          item_id: item.itemId,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    }
+  }
+}
+
+async function runPollCycle(): Promise<void> {
+  const nowMs = Date.now();
+  if (nowMs - pollerState.lastPruneMs >= 3_600_000 || pollerState.lastPruneMs === 0) {
+    db.pruneOldSeenItems(30);
+    pollerState.lastPruneMs = nowMs;
+  }
+
+  const enabledWatches = db.listWatches(true);
+  if (enabledWatches.length === 0) {
+    pollerState.lastPollAt = utcNowIso();
+    pollerState.lastError = null;
+    return;
+  }
+
+  if (!ebayClient.isConfigured()) {
+    pollerState.lastError =
+      'EBAY_CLIENT_ID and EBAY_CLIENT_SECRET are not configured in server environment.';
+    return;
+  }
+
+  let cycleError: string | null = null;
+  for (const watch of enabledWatches) {
+    try {
+      await pollSingleWatch(watch);
+    } catch (err) {
+      cycleError = `Watch #${watch.id} (${watch.name}): ${
+        err instanceof Error ? err.message : String(err)
+      }`;
+      console.error(
+        JSON.stringify({ event: 'watch_poll_error', watch_id: watch.id, error: cycleError })
+      );
+    }
+  }
+  pollerState.lastPollAt = utcNowIso();
+  pollerState.lastError = cycleError;
+}
+
+let pollTimer: NodeJS.Timeout | null = null;
+function startBackgroundPoller(): void {
+  pollerState.running = true;
+  const loop = async () => {
+    const start = Date.now();
+    try {
+      await runPollCycle();
+    } catch (err) {
+      pollerState.lastError = err instanceof Error ? err.message : String(err);
+    } finally {
+      const elapsed = Date.now() - start;
+      const delay = Math.max(1000, POLL_INTERVAL_SECONDS * 1000 - elapsed);
+      pollTimer = setTimeout(loop, delay);
+    }
+  };
+  void loop();
+}
+
+async function startServer(): Promise<void> {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '256kb' }));
+
+  app.get('/healthz', (_req: Request, res: Response) => {
+    res.json({ status: 'ok' });
+  });
+
+  app.get('/api/marketplaces', (_req: Request, res: Response) => {
+    res.json(MARKETPLACES);
+  });
+
+  app.get('/api/watches', (_req: Request, res: Response) => {
+    res.json(db.listWatches());
+  });
+
+  app.post('/api/watches', (req: Request, res: Response) => {
+    try {
+      const data = parseWatchPayload((req.body || {}) as Record<string, unknown>, true);
+      const created = db.createWatch(data);
+      res.status(201).json(created);
+    } catch (err) {
+      res.status(422).json({ detail: err instanceof Error ? err.message : 'Invalid watch payload.' });
+    }
+  });
+
+  app.put('/api/watches/:id', (req: Request, res: Response) => {
+    const watchId = Number(req.params.id);
+    if (!Number.isInteger(watchId) || watchId <= 0) {
+      res.status(400).json({ detail: 'Invalid watch ID.' });
+      return;
+    }
+
+    const existing = db.getWatch(watchId);
+    if (!existing) {
+      res.status(404).json({ detail: 'Watch not found.' });
+      return;
+    }
+
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      // Allow partial toggle updates (e.g. { enabled: false }) as well as full form updates
+      const keys = Object.keys(body);
+      if (keys.length === 1 && keys[0] === 'enabled') {
+        const updated = db.updateWatch(watchId, { enabled: Boolean(body.enabled) });
+        res.json(updated);
+        return;
+      }
+
+      const mergedRaw: Record<string, unknown> = {
+        ...existing,
+        ...body,
+      };
+      const parsed = parseWatchPayload(mergedRaw, true);
+      const updated = db.updateWatch(watchId, parsed);
+      res.json(updated);
+    } catch (err) {
+      res.status(422).json({ detail: err instanceof Error ? err.message : 'Invalid update payload.' });
+    }
+  });
+
+  app.delete('/api/watches/:id', (req: Request, res: Response) => {
+    const watchId = Number(req.params.id);
+    if (!Number.isInteger(watchId) || watchId <= 0) {
+      res.status(400).json({ detail: 'Invalid watch ID.' });
+      return;
+    }
+    const deleted = db.deleteWatch(watchId);
+    if (!deleted) {
+      res.status(404).json({ detail: 'Watch not found.' });
+      return;
+    }
+    res.status(204).end();
+  });
+
+  app.post('/api/preview', async (req: Request, res: Response) => {
+    let params: LiveSearchParams;
+    try {
+      const parsed = parseWatchPayload((req.body || {}) as Record<string, unknown>, false);
+      params = {
+        query: parsed.query ?? '',
+        marketplace_id: parsed.marketplace_id ?? 'EBAY_GB',
+        category_ids: parsed.category_ids ?? '',
+        min_price: parsed.min_price ?? null,
+        max_price: parsed.max_price ?? null,
+        buying_options: parsed.buying_options ?? '',
+        condition_ids: parsed.condition_ids ?? '',
+        enable_typo_search: Boolean(parsed.enable_typo_search),
+        aliases: parsed.aliases ?? '',
+        aspect_filter: parsed.aspect_filter ?? '',
+        exclude_keywords: parsed.exclude_keywords ?? '',
+      };
+    } catch (err) {
+      res.status(422).json({ detail: err instanceof Error ? err.message : 'Invalid preview payload.' });
+      return;
+    }
+
+    try {
+      const result = await ebayClient.searchWatch(params, 10);
+      res.json(result);
+    } catch (err) {
+      if (err instanceof EbayCredentialsMissingError) {
+        res.status(503).json({ detail: err.message });
+        return;
+      }
+      res.status(502).json({
+        detail: err instanceof Error ? err.message : 'Live eBay Browse API preview failed.',
+      });
+    }
+  });
+
+  app.post('/api/test-notify', async (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const topic = String(body.ntfy_topic ?? '').trim();
+    const watchName = String(body.watch_name ?? 'eBay Monitor').trim() || 'eBay Monitor';
+
+    if (!TOPIC_REGEX.test(topic)) {
+      res.status(422).json({
+        detail: 'ntfy_topic must be 1-64 characters using only letters, numbers, hyphens, or underscores.',
+      });
+      return;
+    }
+
+    try {
+      await sendNtfyAlert({
+        topic,
+        title: `[Test] ${watchName} - Push Active`,
+        body: `Live notifications to topic '${topic}' are active.`,
+        clickUrl: 'https://www.ebay.co.uk',
+        priority: '4',
+      });
+      res.json({ status: 'sent', topic });
+    } catch (err) {
+      res.status(502).json({
+        detail: err instanceof Error ? err.message : 'Failed to deliver ntfy push notification.',
+      });
+    }
+  });
+
+  app.get('/api/status', (_req: Request, res: Response) => {
+    const watches = db.listWatches();
+    const activeCount = watches.filter((w) => w.enabled).length;
+    res.json({
+      poller_running: pollerState.running,
+      poll_interval_seconds: POLL_INTERVAL_SECONDS,
+      active_watches: activeCount,
+      total_watches: watches.length,
+      last_poll_at: pollerState.lastPollAt,
+      api_calls_24h: ebayClient.getApiCalls24h(),
+      api_daily_limit: DAILY_API_LIMIT,
+      estimated_daily_calls: estimateDailyApiCalls(watches, POLL_INTERVAL_SECONDS),
+      last_error: pollerState.lastError,
+      ebay_configured: ebayClient.isConfigured(),
+      ntfy_configured: Boolean(resolveNtfyBaseUrl()),
+    });
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  startBackgroundPoller();
+
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.info(
+      JSON.stringify({
+        event: 'server_started',
+        port: PORT,
+        ebay_configured: ebayClient.isConfigured(),
+        ntfy_configured: Boolean(resolveNtfyBaseUrl()),
+        poll_interval_seconds: POLL_INTERVAL_SECONDS,
+      })
+    );
+  });
+
+  const shutdown = () => {
+    if (pollTimer) clearTimeout(pollTimer);
+    pollerState.running = false;
+    server.close(() => {
+      db.close();
+      process.exit(0);
+    });
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+void startServer();

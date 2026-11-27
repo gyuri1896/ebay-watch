@@ -1,0 +1,274 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { WatchConfig } from '../src/lib/ebayEngine.ts';
+
+export interface WatchInput {
+  name: string;
+  query?: string;
+  marketplace_id?: string;
+  category_ids?: string;
+  min_price?: number | null;
+  max_price?: number | null;
+  buying_options?: string;
+  condition_ids?: string;
+  enable_typo_search?: boolean;
+  aliases?: string;
+  aspect_filter?: string;
+  exclude_keywords?: string;
+  ntfy_topic: string;
+  enabled?: boolean;
+}
+
+type RawWatchRow = {
+  id: number;
+  name: string;
+  query: string | null;
+  marketplace_id: string | null;
+  category_ids: string | null;
+  min_price: number | null;
+  max_price: number | null;
+  buying_options: string | null;
+  condition_ids: string | null;
+  enable_typo_search: number;
+  aliases: string | null;
+  aspect_filter: string | null;
+  exclude_keywords: string | null;
+  ntfy_topic: string;
+  enabled: number;
+  seeded: number;
+  created_at: string;
+};
+
+function utcNowIso(): string {
+  return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+function rowToWatch(row: RawWatchRow): WatchConfig {
+  return {
+    id: Number(row.id),
+    name: String(row.name),
+    query: row.query ?? '',
+    marketplace_id: row.marketplace_id || 'EBAY_GB',
+    category_ids: row.category_ids ?? '',
+    min_price: row.min_price === null || row.min_price === undefined ? null : Number(row.min_price),
+    max_price: row.max_price === null || row.max_price === undefined ? null : Number(row.max_price),
+    buying_options: row.buying_options ?? '',
+    condition_ids: row.condition_ids ?? '',
+    enable_typo_search: Boolean(row.enable_typo_search),
+    aliases: row.aliases ?? '',
+    aspect_filter: row.aspect_filter ?? '',
+    exclude_keywords: row.exclude_keywords ?? '',
+    ntfy_topic: String(row.ntfy_topic),
+    enabled: Boolean(row.enabled),
+    seeded: Boolean(row.seeded),
+    created_at: String(row.created_at),
+  };
+}
+
+export class WatchDatabase {
+  private db: DatabaseSync;
+
+  constructor(dbPath: string = process.env.DB_PATH || path.resolve(process.cwd(), 'data', 'ebay_monitor.db')) {
+    if (dbPath !== ':memory:') {
+      const dir = path.dirname(dbPath);
+      if (dir && dir !== '.') {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    if (dbPath !== ':memory:') {
+      this.db.exec('PRAGMA journal_mode = WAL;');
+      this.db.exec('PRAGMA synchronous = NORMAL;');
+    }
+    this.initSchema();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS watches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        query TEXT NOT NULL DEFAULT '',
+        marketplace_id TEXT NOT NULL DEFAULT 'EBAY_GB',
+        category_ids TEXT DEFAULT '',
+        min_price REAL,
+        max_price REAL,
+        buying_options TEXT DEFAULT 'FIXED_PRICE',
+        condition_ids TEXT DEFAULT '',
+        enable_typo_search INTEGER NOT NULL DEFAULT 0,
+        aliases TEXT DEFAULT '',
+        aspect_filter TEXT DEFAULT '',
+        exclude_keywords TEXT DEFAULT '',
+        ntfy_topic TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        seeded INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS seen_items (
+        watch_id INTEGER NOT NULL,
+        item_id TEXT NOT NULL,
+        seen_at TEXT NOT NULL,
+        PRIMARY KEY (watch_id, item_id),
+        FOREIGN KEY (watch_id) REFERENCES watches(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_seen_items_seen_at
+        ON seen_items (seen_at);
+    `);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  listWatches(enabledOnly = false): WatchConfig[] {
+    const sql = enabledOnly
+      ? 'SELECT * FROM watches WHERE enabled = 1 ORDER BY id DESC'
+      : 'SELECT * FROM watches ORDER BY id DESC';
+    const rows = this.db.prepare(sql).all() as RawWatchRow[];
+    return rows.map(rowToWatch);
+  }
+
+  getWatch(id: number): WatchConfig | null {
+    const row = this.db.prepare('SELECT * FROM watches WHERE id = ?').get(id) as RawWatchRow | undefined;
+    return row ? rowToWatch(row) : null;
+  }
+
+  createWatch(data: WatchInput): WatchConfig {
+    const createdAt = utcNowIso();
+    const stmt = this.db.prepare(`
+      INSERT INTO watches (
+        name, query, marketplace_id, category_ids,
+        min_price, max_price, buying_options, condition_ids,
+        enable_typo_search, aliases, aspect_filter, exclude_keywords,
+        ntfy_topic, enabled, seeded, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+    `);
+    const info = stmt.run(
+      data.name,
+      data.query ?? '',
+      data.marketplace_id ?? 'EBAY_GB',
+      data.category_ids ?? '',
+      data.min_price ?? null,
+      data.max_price ?? null,
+      data.buying_options ?? 'FIXED_PRICE',
+      data.condition_ids ?? '',
+      data.enable_typo_search ? 1 : 0,
+      data.aliases ?? '',
+      data.aspect_filter ?? '',
+      data.exclude_keywords ?? '',
+      data.ntfy_topic,
+      data.enabled === false ? 0 : 1,
+      createdAt
+    );
+    const created = this.getWatch(Number(info.lastInsertRowid));
+    if (!created) {
+      throw new Error('Failed to retrieve newly created watch.');
+    }
+    return created;
+  }
+
+  updateWatch(id: number, patch: Partial<WatchInput>): WatchConfig | null {
+    const existing = this.getWatch(id);
+    if (!existing) return null;
+
+    const criteriaKeys: Array<keyof WatchInput> = [
+      'query',
+      'marketplace_id',
+      'category_ids',
+      'enable_typo_search',
+      'aliases',
+      'aspect_filter',
+    ];
+    const criteriaChanged = criteriaKeys.some(
+      (k) => patch[k] !== undefined && patch[k] !== existing[k as keyof WatchConfig]
+    );
+
+    const merged: WatchConfig = {
+      ...existing,
+      ...patch,
+      seeded: criteriaChanged ? false : existing.seeded,
+    };
+
+    this.db
+      .prepare(`
+        UPDATE watches
+        SET name = ?,
+            query = ?,
+            marketplace_id = ?,
+            category_ids = ?,
+            min_price = ?,
+            max_price = ?,
+            buying_options = ?,
+            condition_ids = ?,
+            enable_typo_search = ?,
+            aliases = ?,
+            aspect_filter = ?,
+            exclude_keywords = ?,
+            ntfy_topic = ?,
+            enabled = ?,
+            seeded = ?
+        WHERE id = ?
+      `)
+      .run(
+        merged.name,
+        merged.query,
+        merged.marketplace_id,
+        merged.category_ids,
+        merged.min_price,
+        merged.max_price,
+        merged.buying_options,
+        merged.condition_ids,
+        merged.enable_typo_search ? 1 : 0,
+        merged.aliases,
+        merged.aspect_filter,
+        merged.exclude_keywords,
+        merged.ntfy_topic,
+        merged.enabled ? 1 : 0,
+        merged.seeded ? 1 : 0,
+        id
+      );
+
+    return this.getWatch(id);
+  }
+
+  deleteWatch(id: number): boolean {
+    const info = this.db.prepare('DELETE FROM watches WHERE id = ?').run(id);
+    return Number(info.changes) > 0;
+  }
+
+  markWatchSeeded(id: number): void {
+    this.db.prepare('UPDATE watches SET seeded = 1 WHERE id = ?').run(id);
+  }
+
+  getSeenItemIds(watchId: number): Set<string> {
+    const rows = this.db
+      .prepare('SELECT item_id FROM seen_items WHERE watch_id = ?')
+      .all(watchId) as Array<{ item_id: string }>;
+    return new Set(rows.map((r) => String(r.item_id)));
+  }
+
+  recordSeenItems(watchId: number, itemIds: string[]): void {
+    if (itemIds.length === 0) return;
+    const now = utcNowIso();
+    const stmt = this.db.prepare(
+      'INSERT OR IGNORE INTO seen_items (watch_id, item_id, seen_at) VALUES (?, ?, ?)'
+    );
+    for (const itemId of itemIds) {
+      stmt.run(watchId, itemId, now);
+    }
+  }
+
+  pruneOldSeenItems(days = 30): number {
+    const cutoff = new Date(Date.now() - days * 86_400_000)
+      .toISOString()
+      .replace(/\.\d{3}Z$/, 'Z');
+    const info = this.db
+      .prepare('DELETE FROM seen_items WHERE seen_at < ?')
+      .run(cutoff);
+    return Number(info.changes);
+  }
+}

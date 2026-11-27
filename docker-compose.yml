@@ -1,0 +1,72 @@
+services:
+  ntfy:
+    image: binwiederhier/ntfy:latest
+    container_name: ntfy
+    command:
+      - serve
+    environment:
+      - TZ=${TZ:-Europe/London}
+      # Edit directly here in Dockge OR set NTFY_BASE_URL in Dockge's .env pane
+      - NTFY_BASE_URL=${NTFY_BASE_URL:-https://ntfy.yourdomain.com}
+      - NTFY_UPSTREAM_BASE_URL=https://ntfy.sh
+      - NTFY_BEHIND_PROXY=true
+      - NTFY_AUTH_FILE=/var/lib/ntfy/user.db
+      - NTFY_AUTH_DEFAULT_ACCESS=deny-all
+      - NTFY_ENABLE_LOGIN=true
+      - NTFY_ENABLE_SIGNUP=false
+      - NTFY_CACHE_FILE=/var/cache/ntfy/cache.db
+      - NTFY_ATTACHMENT_CACHE_DIR=/var/cache/ntfy/attachments
+    volumes:
+      - ./ntfy/cache:/var/cache/ntfy
+      - ./ntfy/lib:/var/lib/ntfy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --tries=1 http://localhost:80/v1/health -O - | grep -Eo '\"healthy\"\\s*:\\s*true' || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+    networks:
+      - monitor-net
+      # Uncomment below to expose ntfy to an existing cloudflared Docker network:
+      # - cloudflared-net
+
+  ebay-monitor:
+    image: ebay-monitor:local
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ebay-monitor
+    depends_on:
+      ntfy:
+        condition: service_healthy
+    environment:
+      # All config lives right here for Dockge (or override via Dockge's .env pane)
+      - EBAY_CLIENT_ID=${EBAY_CLIENT_ID:-YOUR_EBAY_PRODUCTION_APP_ID}
+      - EBAY_CLIENT_SECRET=${EBAY_CLIENT_SECRET:-YOUR_EBAY_PRODUCTION_CERT_ID}
+      - NTFY_TOKEN=${NTFY_TOKEN:-}
+      - NTFY_INTERNAL_URL=http://ntfy:80
+      - POLL_INTERVAL_SECONDS=${POLL_INTERVAL_SECONDS:-20}
+      - DB_PATH=/data/ebay_monitor.db
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - TZ=${TZ:-Europe/London}
+    volumes:
+      - ./data:/data
+    ports:
+      # Reachable on your TrueNAS LAN at http://<truenas-ip>:8000
+      - "${WEB_PORT:-8000}:8000"
+    restart: unless-stopped
+    networks:
+      - monitor-net
+      # Optionally attach ebay-monitor to your cloudflared network as well:
+      # - cloudflared-net
+
+networks:
+  monitor-net:
+    driver: bridge
+  # Uncomment this block to attach ntfy (and optionally ebay-monitor) to an
+  # existing external cloudflared Docker network:
+  # cloudflared-net:
+  #   external: true
+  #   name: cloudflared

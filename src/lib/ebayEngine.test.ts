@@ -1,0 +1,284 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  applyExcludeFilter,
+  buildBrowseFilter,
+  buildTypoAliasQuery,
+  countWatchSubqueries,
+  deduplicateListings,
+  estimateDailyApiCalls,
+  filterItemsByTitleRelevance,
+  formatAspectFilter,
+  generateTypoVariants,
+  safeExternalUrl,
+  validateWatchDraft,
+  type PreviewItem,
+  type WatchConfig,
+  type WatchDraft,
+} from './ebayEngine';
+import { WatchDatabase } from '../../server/db';
+import { normalizeEbayItem } from '../../server/ebayClient';
+import { buildDockgeComposeYaml } from './dockgeCompose';
+
+test('generateTypoVariants anchors multi-word typos and never emits bare noise tokens like TRX or 3090', () => {
+  const variants = generateTypoVariants('RTX 3090');
+  assert.ok(variants.includes('RTX3090'), 'Expected concatenated variant RTX3090');
+  assert.ok(variants.includes('RTX-3090'), 'Expected hyphenated variant RTX-3090');
+  assert.ok(variants.includes('RTX 309O'), 'Expected anchored OCR variant RTX 309O');
+  assert.ok(variants.includes('TRX 3090'), 'Expected anchored transposition TRX 3090');
+  assert.ok(variants.includes('RTX 3009'), 'Expected anchored digit swap RTX 3009');
+  assert.ok(!variants.includes('TRX'), 'Must NEVER emit bare TRX');
+  assert.ok(!variants.includes('0390'), 'Must NEVER emit bare 0390');
+  assert.ok(!variants.includes('3090'), 'Must NEVER emit bare 3090 on multi-word query');
+  assert.ok(!variants.map((v) => v.toLowerCase()).includes('rtx 3090'), 'Must not duplicate original query');
+});
+
+test('filterItemsByTitleRelevance drops unrelated Dacia gearboxes, TRX50 boards, and Traxxas RC cars while keeping real gems', () => {
+  const normalRaw = [
+    { title: 'JH3090 gearbox DACIA SANDERO BASIS 2012 1134422' },
+    { title: 'Timing Belt Kit KD465.01 SNR 074109119R' },
+    { title: 'GIGABYTE GeForce RTX 3090 Gaming OC 24GB GDDR6X Graphics Card' },
+  ];
+  const normalRes = filterItemsByTitleRelevance(normalRaw, 'Normal', 'RTX 3090', false, '');
+  assert.equal(normalRes.dropped, 2);
+  assert.equal(normalRes.kept.length, 1);
+  assert.ok(normalRes.kept[0].title.includes('RTX 3090'));
+
+  const typoRaw = [
+    { title: 'ASUS Pro WS TRX50-SAGE WIFI Motherboard' },
+    { title: 'Traxxas TRX-4 Land Rover Defender RC Car' },
+    { title: '1PCS New A20B-2101-0390 Power Board' },
+    { title: 'ASUS TUF RTX3090 24GB Gaming GPU - Quick Sale' },
+    { title: 'MSI TRX 3090 24GB Graphics Card' },
+    { title: 'NVIDIA GA102 24GB Workstation GPU' },
+  ];
+  const typoRes = filterItemsByTitleRelevance(typoRaw, 'Typo/Alias', 'RTX 3090', true, 'GA102');
+  assert.equal(typoRes.dropped, 3);
+  assert.equal(typoRes.kept.length, 3);
+});
+
+test('buildTypoAliasQuery combines typo variants and custom aliases into 1 eBay OR query', () => {
+  const q = buildTypoAliasQuery('RTX 3090', true, 'GA102, 24GB GDDR6X');
+  assert.ok(q.startsWith('(') && q.endsWith(')'), 'OR query must be wrapped in parentheses');
+  assert.ok(q.includes('RTX3090'), 'Should include generated typo variant');
+  assert.ok(q.includes('"TRX 3090"'), 'Should quote anchored multi-word typo variant');
+  assert.ok(q.includes('GA102'), 'Should include single-word alias');
+  assert.ok(q.includes('"24GB GDDR6X"'), 'Should quote multi-word alias');
+});
+
+test('buildBrowseFilter injects matching priceCurrency automatically for each marketplace', () => {
+  const filterDe = buildBrowseFilter({
+    marketplace_id: 'EBAY_DE',
+    min_price: 200,
+    max_price: 650,
+    buying_options: 'FIXED_PRICE,AUCTION',
+    condition_ids: '1000,3000',
+  });
+  assert.equal(
+    filterDe,
+    'price:[200..650],priceCurrency:EUR,buyingOptions:{FIXED_PRICE|AUCTION},conditionIds:{1000|3000}'
+  );
+
+  const filterAu = buildBrowseFilter({
+    marketplace_id: 'EBAY_AU',
+    min_price: null,
+    max_price: 900,
+    buying_options: 'FIXED_PRICE',
+    condition_ids: '',
+  });
+  assert.equal(filterAu, 'price:[..900],priceCurrency:AUD,buyingOptions:{FIXED_PRICE}');
+});
+
+test('formatAspectFilter prepends categoryId prefix when omitted and requires category ID', () => {
+  assert.equal(
+    formatAspectFilter('27386', 'Memory Size:{24 GB},Chipset Manufacturer:{NVIDIA}'),
+    'categoryId:27386,Memory Size:{24 GB},Chipset Manufacturer:{NVIDIA}'
+  );
+  assert.equal(formatAspectFilter('', 'Memory Size:{24 GB}'), '');
+  assert.equal(
+    formatAspectFilter('27386', 'categoryId:27386,Memory Size:{24 GB}'),
+    'categoryId:27386,Memory Size:{24 GB}'
+  );
+});
+
+test('applyExcludeFilter drops matching titles case-insensitively', () => {
+  const items = [
+    { title: 'RTX 3090 Founders Edition 24GB' },
+    { title: 'RTX 3090 Retail BOX ONLY empty' },
+    { title: 'EKWB RTX 3090 Waterblock faulty' },
+  ];
+  const { kept, dropped } = applyExcludeFilter(items, 'box only, waterblock, spares');
+  assert.equal(dropped, 2);
+  assert.equal(kept.length, 1);
+  assert.equal(kept[0].title, 'RTX 3090 Founders Edition 24GB');
+});
+
+test('deduplicateListings preserves first match source priority', () => {
+  const base: Omit<PreviewItem, 'match_source'> = {
+    itemId: 'v1|123|0',
+    title: 'RTX 3090',
+    price: 500,
+    currency: 'GBP',
+    symbol: '£',
+    buyingOptions: ['FIXED_PRICE'],
+    condition: 'Used',
+    thumbnail: 'https://i.ebayimg.com/images/g/sample/s-l225.jpg',
+    itemWebUrl: 'https://www.ebay.co.uk/itm/123',
+    itemCreationDate: '2026-11-27T09:00:00Z',
+  };
+  const deduped = deduplicateListings([
+    { ...base, match_source: 'Normal' },
+    { ...base, match_source: 'Typo/Alias' },
+    { ...base, itemId: 'v1|456|0', match_source: 'Hidden/Aspect' },
+  ]);
+  assert.equal(deduped.length, 2);
+  assert.equal(deduped[0].match_source, 'Normal');
+  assert.equal(deduped[1].match_source, 'Hidden/Aspect');
+});
+
+test('estimateDailyApiCalls counts active sub-queries accurately', () => {
+  const watches: WatchConfig[] = [
+    {
+      id: 1,
+      name: 'All 3 strategies',
+      query: 'RTX 3090',
+      marketplace_id: 'EBAY_GB',
+      category_ids: '27386',
+      min_price: null,
+      max_price: 650,
+      buying_options: 'FIXED_PRICE',
+      condition_ids: '',
+      enable_typo_search: true,
+      aliases: 'GA102',
+      aspect_filter: 'Memory Size:{24 GB}',
+      exclude_keywords: '',
+      ntfy_topic: 'ebay-gpus',
+      enabled: true,
+      seeded: true,
+      created_at: '2026-11-27T00:00:00Z',
+    },
+    {
+      id: 2,
+      name: 'Paused watch ignored',
+      query: 'Sony A7',
+      marketplace_id: 'EBAY_US',
+      category_ids: '',
+      min_price: null,
+      max_price: null,
+      buying_options: 'FIXED_PRICE',
+      condition_ids: '',
+      enable_typo_search: false,
+      aliases: '',
+      aspect_filter: '',
+      exclude_keywords: '',
+      ntfy_topic: 'ebay-cam',
+      enabled: false,
+      seeded: true,
+      created_at: '2026-11-27T00:00:00Z',
+    },
+  ];
+
+  assert.equal(countWatchSubqueries(watches[0]), 3);
+  assert.equal(estimateDailyApiCalls(watches, 60), 4320);
+});
+
+test('validateWatchDraft and safeExternalUrl enforce input hygiene', () => {
+  const emptyDraft: WatchDraft = {
+    name: '',
+    query: '',
+    marketplace_id: 'EBAY_GB',
+    category_ids: '',
+    min_price: '',
+    max_price: '',
+    buying_options: ['FIXED_PRICE'],
+    condition_ids: '',
+    enable_typo_search: false,
+    aliases: '',
+    aspect_filter: '',
+    exclude_keywords: '',
+    ntfy_topic: '',
+  };
+  assert.ok(validateWatchDraft(emptyDraft, true)?.includes('Watch Name'));
+  assert.equal(safeExternalUrl('javascript:alert(1)'), null);
+  assert.equal(safeExternalUrl('https://www.ebay.co.uk/itm/123'), 'https://www.ebay.co.uk/itm/123');
+});
+
+test('WatchDatabase persists watches, seen_items, seeding, and cascade deletes in SQLite', () => {
+  const db = new WatchDatabase(':memory:');
+  try {
+    const created = db.createWatch({
+      name: 'RTX 3090 Live',
+      query: 'RTX 3090',
+      marketplace_id: 'EBAY_DE',
+      min_price: 200,
+      max_price: 650,
+      enable_typo_search: true,
+      aliases: 'GA102',
+      ntfy_topic: 'ebay-gpus',
+    });
+    assert.equal(created.id, 1);
+    assert.equal(created.seeded, false);
+    assert.equal(created.marketplace_id, 'EBAY_DE');
+
+    db.recordSeenItems(created.id, ['v1|100|0', 'v1|101|0']);
+    db.markWatchSeeded(created.id);
+    assert.equal(db.getWatch(created.id)?.seeded, true);
+    assert.deepEqual([...db.getSeenItemIds(created.id)].sort(), ['v1|100|0', 'v1|101|0']);
+
+    const toggled = db.updateWatch(created.id, { enabled: false });
+    assert.equal(toggled?.enabled, false);
+    assert.equal(toggled?.seeded, true, 'Toggling enabled must preserve seeded flag');
+
+    const queryChanged = db.updateWatch(created.id, { query: 'RTX 4090' });
+    assert.equal(queryChanged?.seeded, false, 'Changing query resets seeded flag for safe re-seeding');
+
+    assert.equal(db.deleteWatch(created.id), true);
+    assert.equal(db.getSeenItemIds(created.id).size, 0, 'Deleting watch cascades seen_items');
+  } finally {
+    db.close();
+  }
+});
+
+test('normalizeEbayItem reads currentBidPrice and bidCount for AUCTION listings instead of 0', () => {
+  const normalized = normalizeEbayItem(
+    {
+      itemId: 'v1|123456789|0',
+      title: 'EVGA GeForce RTX 3090 XC3 ULTRA 24GB GDDR6X',
+      currentBidPrice: { value: '919.57', currency: 'GBP' },
+      bidCount: 1,
+      buyingOptions: ['AUCTION'],
+      condition: 'Used',
+      image: { imageUrl: 'http://i.ebayimg.com/images/g/test/s-l225.jpg' },
+      itemWebUrl: 'https://www.ebay.co.uk/itm/123456789',
+    },
+    'Normal',
+    'EBAY_GB'
+  );
+  assert.equal(normalized.price, 919.57);
+  assert.equal(normalized.currency, 'GBP');
+  assert.equal(normalized.symbol, '£');
+  assert.equal(normalized.bidCount, 1);
+  assert.equal(normalized.thumbnail, 'https://i.ebayimg.com/images/g/test/s-l225.jpg');
+});
+
+test('buildDockgeComposeYaml generates paste-only GHCR and direct GitHub URL compose files with named volumes', () => {
+  const ghcrYaml = buildDockgeComposeYaml({
+    githubUser: 'GyuriDev',
+    repoName: 'eBay-Watch',
+    mode: 'ghcr',
+  });
+  assert.ok(ghcrYaml.includes('image: ghcr.io/gyuridev/ebay-watch:latest'));
+  assert.ok(ghcrYaml.includes('ebay-data:/data'));
+  assert.ok(ghcrYaml.includes('EBAY_CLIENT_ID='));
+  assert.ok(!ghcrYaml.includes('env_file:'));
+
+  const gitYaml = buildDockgeComposeYaml({
+    githubUser: 'GyuriDev',
+    repoName: 'eBay-Watch',
+    mode: 'git-build',
+  });
+  assert.ok(gitYaml.includes('context: https://github.com/GyuriDev/eBay-Watch.git#main'));
+  assert.ok(gitYaml.includes('pull_policy: build'));
+});
+
+

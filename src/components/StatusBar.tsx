@@ -1,0 +1,117 @@
+import { DAILY_API_LIMIT, type ServerStatus } from '../lib/ebayEngine';
+
+interface StatusBarProps {
+  status: ServerStatus | null;
+}
+
+export function StatusBar({ status }: StatusBarProps) {
+  const pollerRunning = status?.poller_running ?? false;
+  const pollIntervalSeconds = status?.poll_interval_seconds ?? 20;
+  const activeWatches = status?.active_watches ?? 0;
+  const totalWatches = status?.total_watches ?? 0;
+  const lastPollUtc = status?.last_poll_at
+    ? status.last_poll_at.replace('T', ' ').replace('Z', '')
+    : 'Waiting...';
+  const apiCalls24h = status?.api_calls_24h ?? 0;
+  const apiDailyLimit = status?.api_daily_limit ?? DAILY_API_LIMIT;
+  const estimatedDailyCalls = status?.estimated_daily_calls ?? 0;
+
+  const usagePct = Math.min(100, Math.round((apiCalls24h / apiDailyLimit) * 100));
+  const overQuota = estimatedDailyCalls > apiDailyLimit;
+
+  return (
+    <section
+      aria-label="Poller status metrics"
+      className="border-b border-slate-800 bg-[#111827]"
+    >
+      <div className="max-w-[1400px] mx-auto px-4 sm:px-6 py-3 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-x-6 gap-y-3 text-xs">
+        <div className="flex flex-col gap-0.5">
+          <span className="text-slate-400">Poller Health</span>
+          <div className="flex items-center gap-2 font-semibold">
+            <span className={pollerRunning ? 'text-emerald-400' : 'text-amber-400'}>
+              {status ? (pollerRunning ? 'Running' : 'Stopped') : 'Connecting...'}
+            </span>
+            <span aria-hidden="true" className="text-slate-600">·</span>
+            <span className="font-mono tabular-nums text-slate-300 font-normal">
+              every {pollIntervalSeconds}s
+            </span>
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-0.5">
+          <span className="text-slate-400">Active Watches</span>
+          <span
+            data-testid="status-active-watches"
+            className="font-mono tabular-nums font-semibold text-slate-100"
+          >
+            {activeWatches} / {totalWatches}
+          </span>
+        </div>
+
+        <div className="flex flex-col gap-0.5">
+          <span className="text-slate-400">Last Poll (UTC)</span>
+          <span className="font-mono tabular-nums font-semibold text-slate-100">
+            {lastPollUtc}
+          </span>
+        </div>
+
+        <div className="flex flex-col gap-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-slate-400">24h eBay API Calls</span>
+            <span
+              data-testid="status-api-calls"
+              className="font-mono tabular-nums font-semibold text-slate-100"
+            >
+              {apiCalls24h.toLocaleString()} / {apiDailyLimit.toLocaleString()}
+            </span>
+          </div>
+          <div className="h-1 w-full bg-slate-800 rounded-full overflow-hidden">
+            <div
+              className={`h-full transition-all duration-200 ${
+                usagePct >= 85 ? 'bg-amber-500' : 'bg-sky-500'
+              }`}
+              style={{ width: `${usagePct}%` }}
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-0.5">
+          <span className="text-slate-400">Est. Daily API Calls</span>
+          <div className="flex items-center gap-2">
+            <span
+              data-testid="status-est-daily"
+              className={`font-mono tabular-nums font-semibold ${
+                overQuota ? 'text-amber-400' : 'text-slate-100'
+              }`}
+            >
+              {estimatedDailyCalls.toLocaleString()} / day
+            </span>
+            {overQuota && (
+              <span className="text-[11px] font-medium text-amber-400">
+                Over 5k cap
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {status && !status.ebay_configured && (
+        <div
+          role="status"
+          className="border-t border-amber-500/20 bg-amber-500/10 px-4 sm:px-6 py-2 text-xs text-amber-200"
+        >
+          <div className="max-w-[1400px] mx-auto flex flex-wrap items-center justify-between gap-2">
+            <span>
+              Live eBay API credentials not detected on server. Add{' '}
+              <code className="font-mono text-amber-100">EBAY_CLIENT_ID</code> and{' '}
+              <code className="font-mono text-amber-100">EBAY_CLIENT_SECRET</code> in{' '}
+              <strong>Settings → Secrets</strong> (and optional{' '}
+              <code className="font-mono text-amber-100">NTFY_BASE_URL</code> /{' '}
+              <code className="font-mono text-amber-100">NTFY_TOKEN</code>) to query live eBay listings.
+            </span>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

@@ -1,0 +1,8 @@
+{
+  "name": "eBay Watch — Instant Listing Monitor & Docker Stack",
+  "description": "Production-ready Dockerized FastAPI eBay Browse API monitor with Hidden Gem typo/aspect discovery, self-hosted ntfy iOS push alerts, and interactive live preview dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
