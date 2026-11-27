@@ -340,13 +340,13 @@ export function DeployGuideView({
 
           <ul className="mt-3 space-y-2.5 text-xs text-slate-300 leading-relaxed">
             <li>
-              <strong className="text-white">Cloudflare Tunnel:</strong> Route <code className="font-mono text-sky-300">https://ntfy.yourdomain.com</code> to <code className="font-mono text-slate-200">http://ntfy:80</code> by uncommenting <code className="font-mono text-slate-200">cloudflared-net</code> in your Compose YAML.
+              <strong className="text-white">Cloudflare Tunnel:</strong> Route <code className="font-mono text-sky-300">https://ntfy.yourdomain.com</code> to <code className="font-mono text-slate-200">http://&lt;truenas-ip&gt;:4444</code> (via <code className="font-mono text-slate-200">4444:80</code>), or to <code className="font-mono text-slate-200">http://ntfy:80</code> if sharing <code className="font-mono text-slate-200">cloudflared-net</code>.
             </li>
             <li>
               <strong className="text-white">Instant APNs Wake:</strong> <code className="font-mono text-slate-200">NTFY_UPSTREAM_BASE_URL=https://ntfy.sh</code> relays wake signals to Apple Push without leaking alert contents.
             </li>
             <li>
-              <strong className="text-white">Internal Delivery:</strong> <code className="font-mono text-slate-200">ebay-monitor</code> publishes over Docker DNS (<code className="font-mono text-slate-200">http://ntfy:80/&lt;topic&gt;</code>) with Priority 4, clickable <code className="font-mono text-slate-200">itemWebUrl</code>, and item thumbnail attachment.
+              <strong className="text-white">Internal Delivery:</strong> <code className="font-mono text-slate-200">ebay-monitor</code> publishes directly over Docker DNS to <code className="font-mono text-slate-200">http://ntfy:80/&lt;topic&gt;</code> (ntfy&apos;s internal container port stays <code className="font-mono text-slate-200">80</code> while host port <code className="font-mono text-slate-200">4444</code> serves Cloudflare Tunnel).
             </li>
           </ul>
         </section>

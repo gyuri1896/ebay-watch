@@ -83,8 +83,8 @@ docker compose up -d ebay-monitor
 
 ## 3. Cloudflare Tunnel & iOS / Apple Watch Setup
 
-1. In `docker-compose.yml`, uncomment the `cloudflared-net` external network on the `ntfy` service (and bottom `networks:` block).
-2. In Cloudflare Zero Trust → Networks → Tunnels → Public Hostname, point `https://ntfy.yourdomain.com` to `http://ntfy:80`.
+1. In Cloudflare Zero Trust → Networks → Tunnels → Public Hostname, point `https://ntfy.yourdomain.com` to `http://<truenas-ip>:4444` (mapped via `4444:80`), or uncomment `cloudflared-net` on `ntfy` and point to `http://ntfy:80`.
+2. Inside the Docker network, `ebay-monitor` continues publishing to `http://ntfy:80` (ntfy's internal container port).
 3. Because `NTFY_UPSTREAM_BASE_URL=https://ntfy.sh` is set, self-hosted `ntfy` forwards minimal poll wakes through Apple APNs via `ntfy.sh` so iOS & Apple Watch receive instant notifications without polling delays.
 4. In the iOS **ntfy** app:
    - Settings → Default Server → `https://ntfy.yourdomain.com`

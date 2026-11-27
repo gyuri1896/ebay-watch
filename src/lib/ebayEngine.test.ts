@@ -269,8 +269,14 @@ test('buildDockgeComposeYaml generates paste-only GHCR and direct GitHub URL com
   });
   assert.ok(ghcrYaml.includes('image: ghcr.io/gyuridev/ebay-watch:latest'));
   assert.ok(ghcrYaml.includes('ebay-data:/data'));
+  assert.ok(ghcrYaml.includes('"4444:80"'));
   assert.ok(ghcrYaml.includes('EBAY_CLIENT_ID='));
   assert.ok(!ghcrYaml.includes('env_file:'));
+  assert.ok(
+    ghcrYaml.includes(
+      `- wget -q --tries=1 http://localhost:80/v1/health -O - | grep -Eo '"healthy"\\s*:\\s*true' || exit 1`
+    )
+  );
 
   const gitYaml = buildDockgeComposeYaml({
     githubUser: 'GyuriDev',

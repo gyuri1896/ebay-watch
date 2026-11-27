@@ -42,8 +42,13 @@ export function buildDockgeComposeYaml(options: DockgeComposeOptions): string {
     volumes:
       - ntfy-cache:/var/cache/ntfy
       - ntfy-lib:/var/lib/ntfy
+    ports:
+      # Relay target for external cloudflared tunnel: http://<truenas-ip>:4444
+      - "4444:80"
     healthcheck:
-      test: ["CMD-SHELL", "wget -q --tries=1 http://localhost:80/v1/health -O - | grep -Eo '\\"healthy\\"\\s*:\\s*true' || exit 1"]
+      test:
+        - CMD-SHELL
+        - wget -q --tries=1 http://localhost:80/v1/health -O - | grep -Eo '"healthy"\\s*:\\s*true' || exit 1
       interval: 30s
       timeout: 5s
       retries: 3
@@ -51,8 +56,6 @@ export function buildDockgeComposeYaml(options: DockgeComposeOptions): string {
     restart: unless-stopped
     networks:
       - monitor-net
-      # Uncomment below to expose ntfy to an existing cloudflared Docker network:
-      # - cloudflared-net
 
   ebay-monitor:
 ${sourceBlock}
