@@ -1,92 +1,140 @@
-# eBay Watch — Instant eBay Listing Monitor + Self-Hosted ntfy
+# eBay Watch + Self-Hosted ntfy
 
-A production-ready, Dockerized FastAPI service that continuously polls the **eBay Browse API** (`sort=newlyListed`) and pushes instant alerts with thumbnails and direct listing links to a self-hosted **ntfy** server (configured for instant iOS & Apple Watch push behind a Cloudflare Tunnel).
-
-## Project File Tree
-
-```text
-.
-├── app/
-│   ├── main.py              # FastAPI REST API + asyncio background poller
-│   ├── ebay.py              # OAuth 2.0 client, typo/alias generator & Browse API helper
-│   ├── db.py                # SQLite persistence (watches + seen_items w/ 30d auto-prune)
-│   ├── requirements.txt     # Pinned Python 3.12 runtime dependencies
-│   └── static/
-│       └── index.html       # Responsive dark-mode Web UI (Tailwind CDN + vanilla JS)
-├── Dockerfile               # Minimal non-root Python 3.12-slim image running uvicorn
-├── docker-compose.yml       # ebay-monitor + binwiederhier/ntfy stack
-├── .env.example             # Environment variable template
-└── README.md                # Deployment & post-deploy ntfy CLI guide
-```
-
-## Key Features
-
-- **eBay Browse API + OAuth 2.0 Client Credentials**: Uses `https://api.ebay.com/buy/browse/v1/item_summary/search` with automatic in-memory token caching and refresh 5 minutes before expiry.
-- **Multi-Region Marketplaces**: Per-watch selection across `EBAY_GB`, `EBAY_US`, `EBAY_DE`, `EBAY_FR`, `EBAY_IT`, `EBAY_ES`, `EBAY_AU`, and `EBAY_CA`, automatically injecting `X-EBAY-C-MARKETPLACE-ID` and `priceCurrency:<CURRENCY>`.
-- **Hidden Gem & Typo Hunter**:
-  1. **Normal Search**: Standard `q` query with price, buying option, and condition filters.
-  2. **Typo & Alias Expansion**: Combines spacing/concatenation variants, OCR lookalikes (`3090` → `309O`), fat-finger swaps, and user-supplied MPNs/aliases into a single Browse API `OR` query `(term1,term2,...)` (1 API call).
-  3. **Keyword-less Category + Aspect Search**: Runs an extra Browse API query using `category_ids` + `aspect_filter` without `q` to surface listings where sellers omitted the product name.
-  4. **Local Exclude Keywords**: Drops unwanted terms (`box only`, `waterblock`, `faulty`, `spares`) case-insensitively before deduplication and notification.
-- **First-Run Seeding Safety**: New watches record current listings silently on their first poll (`seeded = true`) and only notify on genuinely newly listed items thereafter.
+Instant eBay Browse API listing monitor (with typo/alias expansion, aspect filtering, and SQLite deduplication) paired with a locked-down self-hosted **ntfy** server for TrueNAS SCALE + Dockge.
 
 ---
 
-## 1. Quick Start — Paste-Only in TrueNAS Dockge (No Scripts, No File Copying)
+## 1. TrueNAS SCALE / Dockge `compose.yaml`
 
-This repository includes `.github/workflows/docker-publish.yml`, which automatically builds a multi-arch (`linux/amd64` + `linux/arm64`) Docker image and publishes it for free to **GitHub Container Registry (`ghcr.io`)** whenever you push to `main`.
+In **Dockge** → **+ Compose**, paste the stack below. Replace `<your-github-username>/<your-repo>`, `<pool>`, your eBay Production credentials, and `NTFY_BASE_URL` (leave `NTFY_TOKEN` blank until Step 2).
 
-1. **Save this project to GitHub** (using AI Studio's **Save to GitHub** button or `git push`).
-2. Wait ~60 seconds for the **Build & Publish Docker Image (GHCR)** GitHub Action to turn green, then (if needed) set the `ebay-watch` package visibility to **Public** under your GitHub profile → **Packages**.
-3. Open **Dockge** → **+ Compose** → paste the Compose definition from the **Deploy Guide** tab (using `image: ghcr.io/<your-github-username>/<repo-name>:latest` and Docker named volumes so zero host permissions or scripts are needed).
-4. Fill in `EBAY_CLIENT_ID`, `EBAY_CLIENT_SECRET`, and `NTFY_BASE_URL` inline and click **Deploy**.
+```yaml
+services:
+  ntfy:
+    image: binwiederhier/ntfy:latest
+    container_name: ntfy
+    command:
+      - serve
+    environment:
+      - TZ=Europe/London
+      # Use http://<truenas-ip>:4444 for local testing, or https://ntfy.yourdomain.com with Cloudflare Tunnel
+      - NTFY_BASE_URL=http://<truenas-ip>:4444
+      - NTFY_UPSTREAM_BASE_URL=https://ntfy.sh
+      - NTFY_BEHIND_PROXY=true
+      - NTFY_AUTH_FILE=/var/lib/ntfy/user.db
+      - NTFY_AUTH_DEFAULT_ACCESS=deny-all
+      - NTFY_ENABLE_LOGIN=true
+      - NTFY_ENABLE_SIGNUP=false
+      - NTFY_CACHE_FILE=/var/cache/ntfy/cache.db
+      - NTFY_ATTACHMENT_CACHE_DIR=/var/cache/ntfy/attachments
+    volumes:
+      - /mnt/<pool>/stacks/ebay-watch/ntfy/cache:/var/cache/ntfy
+      - /mnt/<pool>/stacks/ebay-watch/ntfy/lib:/var/lib/ntfy
+    ports:
+      # Exposed on host port 4444 for LAN testing & external cloudflared relay
+      - 4444:80
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q --tries=1 http://localhost:80/v1/health -O - | grep -Eo '"healthy"\s*:\s*true' || exit 1
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+    networks:
+      - monitor-net
 
-> **Alternative without GHCR:** On any public GitHub repo, replace `image: ghcr.io/...` with `build: { context: https://github.com/<user>/<repo>.git#main, dockerfile: Dockerfile }` and `pull_policy: build`—Dockge pulls and builds directly from GitHub with zero scripts.
+  ebay-monitor:
+    image: ghcr.io/<your-github-username>/<your-repo>:latest
+    container_name: ebay-monitor
+    depends_on:
+      ntfy:
+        condition: service_healthy
+    environment:
+      - EBAY_CLIENT_ID=
+      - EBAY_CLIENT_SECRET=
+      - NTFY_TOKEN=
+      - NTFY_INTERNAL_URL=http://ntfy:80
+      - POLL_INTERVAL_SECONDS=20
+      - DB_PATH=/data/ebay_monitor.db
+      - LOG_LEVEL=INFO
+      - TZ=Europe/London
+    volumes:
+      - /mnt/<pool>/stacks/ebay-watch/ebay-monitor/data:/data
+    ports:
+      - 8000:8000
+    restart: unless-stopped
+    networks:
+      - monitor-net
 
-### Local Build Fallback (Offline / No GitHub)
-
-```bash
-mkdir -p data ntfy/cache ntfy/lib
-sudo chown -R 10001:10001 data
-docker compose up -d --build
+networks:
+  monitor-net:
+    driver: bridge
 ```
 
-The Web UI is available at `http://<host-ip>:8000` (override port with `WEB_PORT`).
+> **TrueNAS host folder permission note:** `ebay-monitor` runs as non-root UID `10001`. If using host bind mounts above, ensure the data folder is writable once before deploying:
+> ```bash
+> mkdir -p /mnt/<pool>/stacks/ebay-watch/{ntfy/cache,ntfy/lib,ebay-monitor/data}
+> sudo chown -R 10001:10001 /mnt/<pool>/stacks/ebay-watch/ebay-monitor/data
+> ```
 
 ---
 
-## 2. Exact Post-Deploy `ntfy` User, ACL & Token CLI Commands
+## 2. Create `ntfy` Users & Bot Token (`docker exec`)
 
-Because `NTFY_AUTH_DEFAULT_ACCESS=deny-all` is enabled, create an admin user (for your iPhone/Apple Watch ntfy app) and a dedicated bot token (for `ebay-monitor`):
+Because `NTFY_AUTH_DEFAULT_ACCESS=deny-all` is set, create both a **personal admin user** (for the Web UI and mobile app) and a **write-only bot token** (for `ebay-monitor`). Run these directly in the TrueNAS Shell using the `ntfy` container name (no `docker compose` needed):
 
 ```bash
-# 1. Create your personal admin account (you will be prompted for a password)
-docker compose exec -it ntfy ntfy user add --role=admin yourname
+# 1. Create your personal admin user (for the mobile app & ntfy Web UI)
+docker exec -it ntfy ntfy user add --role=admin yourname
 
 # 2. Create a dedicated low-privilege publisher account for ebay-monitor
-docker compose exec -it ntfy ntfy user add ebay-bot
+docker exec -it ntfy ntfy user add ebay-bot
 
 # 3. Grant write-only access on your eBay alert topics (adjust pattern as needed)
-docker compose exec ntfy ntfy access ebay-bot 'ebay-*' write-only
+docker exec ntfy ntfy access ebay-bot 'ebay-*' write-only
 
-# 4. Generate a non-expiring Bearer access token for ebay-bot
-docker compose exec ntfy ntfy token add --label="ebay-monitor" ebay-bot
+# 4. Generate a non-expiring Bearer token for ebay-bot (prints tk_...)
+docker exec ntfy ntfy token add --label="ebay-monitor" ebay-bot
 ```
 
-Copy the printed `tk_...` token into `.env` as `NTFY_TOKEN="tk_..."` and recreate `ebay-monitor`:
-
-```bash
-docker compose up -d ebay-monitor
-```
+Paste the printed `tk_...` token into `NTFY_TOKEN=` in Dockge and click **Deploy**.
 
 ---
 
-## 3. Cloudflare Tunnel & iOS / Apple Watch Setup
+## 3. Option A — Local LAN Setup (Test First)
 
-1. In Cloudflare Zero Trust → Networks → Tunnels → Public Hostname, point `https://ntfy.yourdomain.com` to `http://<truenas-ip>:4444` (mapped via `4444:80`), or uncomment `cloudflared-net` on `ntfy` and point to `http://ntfy:80`.
-2. Inside the Docker network, `ebay-monitor` continues publishing to `http://ntfy:80` (ntfy's internal container port).
-3. Because `NTFY_UPSTREAM_BASE_URL=https://ntfy.sh` is set, self-hosted `ntfy` forwards minimal poll wakes through Apple APNs via `ntfy.sh` so iOS & Apple Watch receive instant notifications without polling delays.
-4. In the iOS **ntfy** app:
-   - Settings → Default Server → `https://ntfy.yourdomain.com`
-   - Manage Users → Add User (`yourname` + password)
-   - Subscribe to your watch topic (e.g., `ebay-gpus`) and click **Test Push** in the eBay Watch UI.
+Use this to verify pushes on your local network before setting up Cloudflare Tunnel:
+
+1. Keep `NTFY_BASE_URL=http://<truenas-ip>:4444` in `compose.yaml`.
+2. Open the **eBay Watch UI** at `http://<truenas-ip>:8000` and create a watch with a topic matching your ACL (e.g., `ebay-gpus`).
+3. Open the **ntfy Web UI** at `http://<truenas-ip>:4444` (or point the **ntfy** mobile app's server URL to `http://<truenas-ip>:4444` while on Wi-Fi):
+   - Sign in with your personal admin account (`yourname` + password).
+   - Click **Subscribe to topic** and enter the exact topic name (`ebay-gpus`). *(ntfy never auto-lists topics until you subscribe.)*
+4. Click **Test Push** in eBay Watch—the alert appears immediately in `ntfy`.
+
+*(Note: iOS background push via Apple APNs requires a public HTTPS URL; use Option B below for iOS & Apple Watch instant delivery away from home.)*
+
+---
+
+## 4. Option B — Cloudflare Tunnel Setup (Remote + iOS / Apple Watch)
+
+Once local testing works, expose `ntfy` securely over HTTPS without putting `cloudflared` on the same Docker network:
+
+1. In **Cloudflare Zero Trust → Networks → Tunnels → Public Hostname**, route:
+   - Public hostname: `https://ntfy.yourdomain.com`
+   - Service URL: `http://<truenas-ip>:4444`
+2. In Dockge, update `NTFY_BASE_URL=https://ntfy.yourdomain.com` and click **Deploy**.
+   - `NTFY_UPSTREAM_BASE_URL=https://ntfy.sh` relays minimal APNs wake pings so iOS & Apple Watch alert instantly without exposing message contents.
+   - `ebay-monitor` still publishes privately over Docker DNS to `http://ntfy:80`.
+3. In the **iOS / Android ntfy app**:
+   - **Settings → Default Server:** `https://ntfy.yourdomain.com`
+   - **Manage Users → Add User:** `yourname` + password
+   - **Subscribe (`+`):** enter your watch topic (e.g., `ebay-gpus`) and verify with **Test Push**.
+
+---
+
+## Updating the Image
+
+Push changes to `main` on GitHub—`.github/workflows/docker-publish.yml` automatically builds and publishes a new multi-arch image (`linux/amd64`, `linux/arm64`) to `ghcr.io`. In Dockge, click **Update** on the stack to pull and restart.

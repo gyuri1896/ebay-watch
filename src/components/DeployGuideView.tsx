@@ -23,20 +23,26 @@ interface CommandBlock {
 const POST_DEPLOY_COMMANDS: CommandBlock[] = [
   {
     id: 'ntfy-users',
-    title: 'Post-Deploy ntfy Users, ACL & Bot Token (Run in Dockge ntfy Terminal)',
+    title: 'Post-Deploy ntfy Users, ACL & Bot Token (TrueNAS Shell)',
     description:
-      'Open the ntfy container Bash terminal inside Dockge (or run via docker compose exec) to lock down your public Cloudflare Tunnel endpoint with deny-all ACLs.',
-    command: `# If inside Dockge's ntfy container Bash terminal, omit "docker compose exec ntfy"
-ntfy user add --role=admin yourname
-ntfy user add ebay-bot
-ntfy access ebay-bot 'ebay-*' write-only
-ntfy token add --label="ebay-monitor" ebay-bot`,
+      'Run directly in the TrueNAS Shell against the ntfy container (no docker compose needed). Creates your personal admin user for the mobile app and a write-only bot token for ebay-monitor.',
+    command: `# 1. Personal admin account (for mobile app & ntfy Web UI)
+docker exec -it ntfy ntfy user add --role=admin yourname
+
+# 2. Dedicated publisher account for ebay-monitor
+docker exec -it ntfy ntfy user add ebay-bot
+
+# 3. Grant write-only access on eBay alert topics
+docker exec ntfy ntfy access ebay-bot 'ebay-*' write-only
+
+# 4. Mint a non-expiring Bearer token (prints tk_...)
+docker exec ntfy ntfy token add --label="ebay-monitor" ebay-bot`,
   },
   {
     id: 'apply-token',
     title: 'Paste NTFY_TOKEN into Dockge Compose & Click Deploy',
     description:
-      'Copy the printed tk_... token into NTFY_TOKEN=tk_... in Dockge’s YAML editor and click Deploy. Your Web UI is live on your LAN at http://<truenas-ip>:8000.',
+      'Copy the printed tk_... token into NTFY_TOKEN= in Dockge’s YAML editor and click Deploy. Then log into ntfy with your admin user and subscribe to your exact watch topic (e.g. ebay-gpus).',
     command: `      - NTFY_TOKEN=tk_your_generated_token_here`,
   },
 ];
