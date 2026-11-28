@@ -258,29 +258,38 @@ async def send_ntfy_alert(
     body: str,
     click_url: str | None = None,
     attach_url: str | None = None,
-    priority: str = "4",
+    priority: int | str = 4,
 ) -> None:
-    """Publish alert directly to internal Docker ntfy container."""
+    """Publish alert via ntfy's UTF-8 JSON API (avoids ASCII header crashes on £/€)."""
     if not TOPIC_PATTERN.match(topic):
         raise ValueError(f"Invalid ntfy topic: {topic}")
 
-    url = f"{NTFY_INTERNAL_URL}/{topic}"
-    headers: dict[str, str] = {
-        "Title": _sanitize_header(title, max_len=200),
-        "Priority": _sanitize_header(priority, max_len=10),
+    try:
+        prio_num = max(1, min(5, int(priority)))
+    except (TypeError, ValueError):
+        prio_num = 4
+
+    payload: dict[str, Any] = {
+        "topic": topic,
+        "title": _sanitize_header(title, max_len=200),
+        "message": body,
+        "priority": prio_num,
     }
-    if NTFY_TOKEN:
-        headers["Authorization"] = f"Bearer {NTFY_TOKEN}"
 
     safe_click = _safe_https_url(click_url)
     if safe_click:
-        headers["Click"] = safe_click
+        payload["click"] = safe_click
 
     safe_attach = _safe_https_url(attach_url)
     if safe_attach:
-        headers["Attach"] = safe_attach
+        payload["attach"] = safe_attach
 
-    resp = await ntfy_http.post(url, content=body.encode("utf-8"), headers=headers)
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if NTFY_TOKEN:
+        headers["Authorization"] = f"Bearer {NTFY_TOKEN}"
+
+    url = f"{NTFY_INTERNAL_URL}/"
+    resp = await ntfy_http.post(url, json=payload, headers=headers)
     if resp.status_code >= 400:
         logger.error(
             "ntfy_publish_failed topic=%s status=%s body=%s",
@@ -293,7 +302,10 @@ async def send_ntfy_alert(
 
 async def _poll_single_watch(watch: dict[str, Any]) -> None:
     watch_id = int(watch["id"])
-    result = await ebay_client.search_watch(watch, limit=20)
+    # Seed a deeper window (50) on first poll (still 1 API call) so sold items
+    # don't shift older listings into the top 20 and trigger false alerts.
+    poll_limit = 50 if not watch["seeded"] else 20
+    result = await ebay_client.search_watch(watch, limit=poll_limit)
     items = result["items"]
     item_ids = [item["itemId"] for item in items if item.get("itemId")]
 
@@ -314,18 +326,16 @@ async def _poll_single_watch(watch: dict[str, Any]) -> None:
     if not new_items:
         return
 
-    await asyncio.to_thread(
-        db.record_seen_items,
-        watch_id,
-        [item["itemId"] for item in new_items],
-    )
-
     mp = get_marketplace(watch["marketplace_id"])
     for item in new_items:
         currency_symbol = CURRENCY_SYMBOLS.get(item["currency"], mp.symbol)
-        price_display = item["price"] or "N/A"
-        title = f"[{item['match_source']}] {watch['name']} - {currency_symbol}{price_display}"
+        price_display = f"{currency_symbol}{item['price']}" if item.get("price") else "Price N/A"
+        title = f"[{item['match_source']}] {watch['name']} - {price_display}"
         options_str = ", ".join(item["buyingOptions"]) if item["buyingOptions"] else "Listing"
+        bid_count = item.get("bidCount")
+        if bid_count is not None:
+            bid_label = "1 bid" if bid_count == 1 else f"{bid_count} bids"
+            options_str = f"{options_str} ({bid_label})"
         condition_str = f" | {item['condition']}" if item["condition"] else ""
         body = f"{item['title']}\n{options_str}{condition_str} ({watch['marketplace_id']})"
 
@@ -336,18 +346,19 @@ async def _poll_single_watch(watch: dict[str, Any]) -> None:
                 body=body,
                 click_url=item.get("itemWebUrl"),
                 attach_url=item.get("thumbnail") or None,
-                priority="4",
+                priority=4,
             )
+            await asyncio.to_thread(db.record_seen_items, watch_id, [item["itemId"]])
             logger.info(
-                "alert_sent watch_id=%s item_id=%s source=%s topic=%s price=%s%s",
+                "alert_sent watch_id=%s item_id=%s source=%s topic=%s price=%s",
                 watch_id,
                 item["itemId"],
                 item["match_source"],
                 watch["ntfy_topic"],
-                currency_symbol,
                 price_display,
             )
         except Exception as exc:
+            poller_state.last_error = f"ntfy delivery failed for '{watch['name']}': {exc}"
             logger.error(
                 "alert_delivery_error watch_id=%s item_id=%s error=%s",
                 watch_id,
@@ -377,10 +388,15 @@ async def poll_loop() -> None:
 
             try:
                 enabled_watches = await asyncio.to_thread(db.list_watches, True)
+                cycle_had_error = False
                 for watch in enabled_watches:
                     try:
+                        prev_err = poller_state.last_error
                         await _poll_single_watch(watch)
+                        if poller_state.last_error != prev_err:
+                            cycle_had_error = True
                     except Exception as exc:
+                        cycle_had_error = True
                         poller_state.last_error = f"Watch #{watch['id']} ({watch['name']}): {exc}"
                         logger.error(
                             "watch_poll_error watch_id=%s error=%s",
@@ -388,7 +404,7 @@ async def poll_loop() -> None:
                             exc,
                         )
                 poller_state.last_poll_at = _utc_now_iso()
-                if enabled_watches:
+                if not cycle_had_error:
                     poller_state.last_error = None
             except Exception as exc:
                 poller_state.last_error = str(exc)
@@ -504,10 +520,10 @@ async def api_test_notify(payload: TestNotifyRequest) -> dict[str, str]:
     try:
         await send_ntfy_alert(
             topic=payload.ntfy_topic,
-            title=f"[Test] {label} - Push Active",
-            body=f"Instant notifications to topic '{payload.ntfy_topic}' are working.",
+            title=f"[Test] {label} - £0.00 Push Active",
+            body=f"Instant UTF-8 notifications to topic '{payload.ntfy_topic}' are working.",
             click_url="https://www.ebay.co.uk",
-            priority="4",
+            priority=4,
         )
         return {"status": "sent", "topic": payload.ntfy_topic}
     except Exception as exc:

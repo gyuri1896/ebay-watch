@@ -71,7 +71,7 @@ async function sendNtfyAlert(params: {
   body: string;
   clickUrl?: string;
   attachUrl?: string;
-  priority?: string;
+  priority?: number | string;
 }): Promise<void> {
   if (!TOPIC_REGEX.test(params.topic)) {
     throw new Error('Invalid ntfy topic.');
@@ -83,9 +83,24 @@ async function sendNtfyAlert(params: {
     );
   }
 
+  const parsedPrio = Number(params.priority ?? 4);
+  const priority = Number.isFinite(parsedPrio) ? Math.min(5, Math.max(1, Math.round(parsedPrio))) : 4;
+
+  const payload: Record<string, unknown> = {
+    topic: params.topic,
+    title: sanitizeHeader(params.title, 200),
+    message: params.body,
+    priority,
+  };
+
+  const safeClick = safeHttpUrl(params.clickUrl);
+  if (safeClick) payload.click = safeClick;
+
+  const safeAttach = safeHttpUrl(params.attachUrl);
+  if (safeAttach) payload.attach = safeAttach;
+
   const headers: Record<string, string> = {
-    Title: sanitizeHeader(params.title, 200),
-    Priority: sanitizeHeader(params.priority || '4', 10),
+    'Content-Type': 'application/json',
   };
 
   const token = (process.env.NTFY_TOKEN || '').trim();
@@ -93,16 +108,10 @@ async function sendNtfyAlert(params: {
     headers.Authorization = `Bearer ${token}`;
   }
 
-  const safeClick = safeHttpUrl(params.clickUrl);
-  if (safeClick) headers.Click = safeClick;
-
-  const safeAttach = safeHttpUrl(params.attachUrl);
-  if (safeAttach) headers.Attach = safeAttach;
-
-  const resp = await fetch(`${baseUrl}/${params.topic}`, {
+  const resp = await fetch(`${baseUrl}/`, {
     method: 'POST',
     headers,
-    body: params.body,
+    body: JSON.stringify(payload),
     signal: AbortSignal.timeout(10_000),
   });
 
@@ -200,7 +209,8 @@ function parseWatchPayload(body: Record<string, unknown>, requireSaveFields: boo
 }
 
 async function pollSingleWatch(watch: WatchConfig): Promise<void> {
-  const result = await ebayClient.searchWatch(watch, 20);
+  const pollLimit = !watch.seeded ? 50 : 20;
+  const result = await ebayClient.searchWatch(watch, pollLimit);
   const items = result.items;
   const itemIds = items.map((i) => i.itemId).filter(Boolean);
 
@@ -222,17 +232,15 @@ async function pollSingleWatch(watch: WatchConfig): Promise<void> {
   const newItems = items.filter((item) => item.itemId && !seen.has(item.itemId));
   if (newItems.length === 0) return;
 
-  db.recordSeenItems(
-    watch.id,
-    newItems.map((i) => i.itemId)
-  );
-
   const mp = getMarketplace(watch.marketplace_id);
   for (const item of newItems) {
     const priceLabel =
       item.price !== null ? `${item.symbol || mp.symbol}${item.price}` : 'Price N/A';
     const title = `[${item.match_source}] ${watch.name} - ${priceLabel}`;
-    const opts = item.buyingOptions.join(', ') || 'Listing';
+    let opts = item.buyingOptions.join(', ') || 'Listing';
+    if (typeof item.bidCount === 'number') {
+      opts = `${opts} (${item.bidCount === 1 ? '1 bid' : `${item.bidCount} bids`})`;
+    }
     const cond = item.condition ? ` | ${item.condition}` : '';
     const body = `${item.title}\n${opts}${cond} (${watch.marketplace_id})`;
 
@@ -243,15 +251,18 @@ async function pollSingleWatch(watch: WatchConfig): Promise<void> {
         body,
         clickUrl: item.itemWebUrl,
         attachUrl: item.thumbnail || undefined,
-        priority: '4',
+        priority: 4,
       });
+      db.recordSeenItems(watch.id, [item.itemId]);
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      pollerState.lastError = `ntfy delivery failed for '${watch.name}': ${msg}`;
       console.error(
         JSON.stringify({
           event: 'ntfy_delivery_error',
           watch_id: watch.id,
           item_id: item.itemId,
-          error: err instanceof Error ? err.message : String(err),
+          error: msg,
         })
       );
     }
@@ -281,7 +292,11 @@ async function runPollCycle(): Promise<void> {
   let cycleError: string | null = null;
   for (const watch of enabledWatches) {
     try {
+      const prevErr = pollerState.lastError;
       await pollSingleWatch(watch);
+      if (pollerState.lastError && pollerState.lastError !== prevErr) {
+        cycleError = pollerState.lastError;
+      }
     } catch (err) {
       cycleError = `Watch #${watch.id} (${watch.name}): ${
         err instanceof Error ? err.message : String(err)
@@ -440,10 +455,10 @@ async function startServer(): Promise<void> {
     try {
       await sendNtfyAlert({
         topic,
-        title: `[Test] ${watchName} - Push Active`,
-        body: `Live notifications to topic '${topic}' are active.`,
+        title: `[Test] ${watchName} - £0.00 Push Active`,
+        body: `Live UTF-8 notifications to topic '${topic}' are active.`,
         clickUrl: 'https://www.ebay.co.uk',
-        priority: '4',
+        priority: 4,
       });
       res.json({ status: 'sent', topic });
     } catch (err) {
