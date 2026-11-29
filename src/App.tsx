@@ -14,6 +14,7 @@ import { PreviewPanel } from './components/PreviewPanel';
 import { WatchesList } from './components/WatchesList';
 import { ProjectFilesView } from './components/ProjectFilesView';
 import { DeployGuideView } from './components/DeployGuideView';
+import { BrandLogo } from './components/BrandLogo';
 
 type ActiveTab = 'monitor' | 'files' | 'deploy';
 
@@ -325,13 +326,14 @@ export default function App() {
         <div className="max-w-[1400px] mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-4 sm:gap-8">
           <a
             href="#monitor"
+            aria-label="eBay Watch"
             onClick={(e) => {
               e.preventDefault();
               setActiveTab('monitor');
             }}
-            className="text-sm sm:text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+            className="inline-flex items-center whitespace-nowrap shrink-0"
           >
-            eBay Watch
+            <BrandLogo />
           </a>
 
           <nav aria-label="Primary navigation" className="flex items-center gap-4 sm:gap-6 text-xs sm:text-sm font-medium min-w-0">

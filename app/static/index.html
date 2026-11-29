@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Cdefs%3E%3CradialGradient id='bg' cx='50%25' cy='50%25' r='50%25'%3E%3Cstop offset='0%25' stop-color='%230E1E36'/%3E%3Cstop offset='100%25' stop-color='%23060D1A'/%3E%3C/radialGradient%3E%3ClinearGradient id='r' x1='32' y1='10' x2='32' y2='54' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%238CF8FF'/%3E%3Cstop offset='35%25' stop-color='%232FD8F4'/%3E%3Cstop offset='72%25' stop-color='%233294F0'/%3E%3Cstop offset='100%25' stop-color='%235C6CE8'/%3E%3C/linearGradient%3E%3ClinearGradient id='o' x1='40' y1='58' x2='26' y2='5' gradientUnits='userSpaceOnUse'%3E%3Cstop offset='0%25' stop-color='%23546CE8' stop-opacity='0.82'/%3E%3Cstop offset='45%25' stop-color='%232BB5EE' stop-opacity='0.9'/%3E%3Cstop offset='100%25' stop-color='%2372F2FF'/%3E%3C/linearGradient%3E%3CradialGradient id='gl' cx='50%25' cy='50%25' r='50%25'%3E%3Cstop offset='0%25' stop-color='%23FF9F1C' stop-opacity='0.95'/%3E%3Cstop offset='45%25' stop-color='%23F97316' stop-opacity='0.45'/%3E%3Cstop offset='100%25' stop-color='%23F97316' stop-opacity='0'/%3E%3C/radialGradient%3E%3CradialGradient id='bc' cx='38%25' cy='35%25' r='65%25'%3E%3Cstop offset='0%25' stop-color='%23FDE047'/%3E%3Cstop offset='55%25' stop-color='%23FB923C'/%3E%3Cstop offset='100%25' stop-color='%23EA580C'/%3E%3C/radialGradient%3E%3C/defs%3E%3Ccircle cx='32' cy='32' r='31' fill='url(%23bg)'/%3E%3Cpath d='M58.25 23.47A27.6 27.6 0 1 1 50.82 11.82' stroke='url(%23o)' stroke-width='2.1' stroke-linecap='round'/%3E%3Cpolygon points='54.45,15.85 52.05,8.85 48.20,13.25' fill='%2347DDF8'/%3E%3Ccircle cx='32' cy='32' r='14.3' stroke='%2338BDF8' stroke-opacity='0.6' stroke-width='1.5'/%3E%3Ccircle cx='32' cy='32' r='7.4' stroke='%2338BDF8' stroke-opacity='0.62' stroke-width='1.5'/%3E%3Cpath d='M32 10.8V53.2M10.8 32H53.2' stroke='%2338BDF8' stroke-opacity='0.58' stroke-width='1.4'/%3E%3Ccircle cx='32' cy='32' r='21.2' stroke='url(%23r)' stroke-width='3.7'/%3E%3Cline x1='32' y1='32' x2='42.15' y2='21.85' stroke='%238CEEFF' stroke-width='2.6' stroke-linecap='round'/%3E%3Ccircle cx='32' cy='32' r='3.2' fill='%232DD4F4'/%3E%3Ccircle cx='42.15' cy='21.85' r='8.2' fill='url(%23gl)'/%3E%3Ccircle cx='42.15' cy='21.85' r='4.1' fill='url(%23bc)'/%3E%3C/svg%3E" />
   <title>eBay Watch — Instant Listing Monitor</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -26,8 +27,73 @@
   <!-- Top Header -->
   <header class="border-b border-slate-800 bg-[#0E131F]">
     <div class="max-w-[1400px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-6">
-      <a href="/" class="text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0">
-        eBay Watch
+      <a href="/" aria-label="eBay Watch" class="inline-flex items-center gap-2.5 whitespace-nowrap shrink-0 select-none">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" class="w-11 h-11 shrink-0" aria-hidden="true">
+          <defs>
+            <radialGradient id="ew-static-ambient" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stop-color="#38E8FF" stop-opacity="0.32" />
+              <stop offset="55%" stop-color="#0EA5E9" stop-opacity="0.1" />
+              <stop offset="100%" stop-color="#0EA5E9" stop-opacity="0" />
+            </radialGradient>
+            <radialGradient id="ew-static-sweep" cx="62%" cy="34%" r="54%">
+              <stop offset="0%" stop-color="#38E8FF" stop-opacity="0.34" />
+              <stop offset="65%" stop-color="#0E2E52" stop-opacity="0.35" />
+              <stop offset="100%" stop-color="#081426" stop-opacity="0.7" />
+            </radialGradient>
+            <linearGradient id="ew-static-ring" x1="32" y1="10" x2="32" y2="54" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#8CF8FF" />
+              <stop offset="35%" stop-color="#2FD8F4" />
+              <stop offset="72%" stop-color="#3294F0" />
+              <stop offset="100%" stop-color="#5C6CE8" />
+            </linearGradient>
+            <linearGradient id="ew-static-orbit" x1="40" y1="58" x2="26" y2="5" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#546CE8" stop-opacity="0.78" />
+              <stop offset="45%" stop-color="#2BB5EE" stop-opacity="0.88" />
+              <stop offset="100%" stop-color="#72F2FF" stop-opacity="1" />
+            </linearGradient>
+            <linearGradient id="ew-static-grid" x1="32" y1="11" x2="32" y2="53" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#67E8F9" stop-opacity="0.72" />
+              <stop offset="100%" stop-color="#3B82F6" stop-opacity="0.52" />
+            </linearGradient>
+            <radialGradient id="ew-static-blip-glow" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stop-color="#FF9F1C" stop-opacity="0.95" />
+              <stop offset="45%" stop-color="#F97316" stop-opacity="0.45" />
+              <stop offset="100%" stop-color="#F97316" stop-opacity="0" />
+            </radialGradient>
+            <radialGradient id="ew-static-blip-core" cx="38%" cy="35%" r="65%">
+              <stop offset="0%" stop-color="#FDE047" />
+              <stop offset="55%" stop-color="#FB923C" />
+              <stop offset="100%" stop-color="#EA580C" />
+            </radialGradient>
+          </defs>
+          <circle cx="46" cy="18" r="15" fill="url(#ew-static-ambient)" />
+          <circle cx="32" cy="32" r="21.2" fill="url(#ew-static-sweep)" />
+          <path d="M58.25 23.47A27.6 27.6 0 1 1 50.82 11.82" stroke="url(#ew-static-orbit)" stroke-width="1.9" stroke-linecap="round" />
+          <polygon points="54.45,15.85 52.05,8.85 48.20,13.25" fill="#47DDF8" />
+          <circle cx="32" cy="32" r="14.3" stroke="url(#ew-static-grid)" stroke-width="1.45" />
+          <circle cx="32" cy="32" r="7.4" stroke="url(#ew-static-grid)" stroke-width="1.45" />
+          <path d="M32 10.8V53.2M10.8 32H53.2" stroke="url(#ew-static-grid)" stroke-width="1.35" />
+          <circle cx="32" cy="32" r="21.2" stroke="url(#ew-static-ring)" stroke-width="3.5" />
+          <line x1="32" y1="32" x2="42.15" y2="21.85" stroke="#8CEEFF" stroke-width="2.4" stroke-linecap="round" />
+          <circle cx="32" cy="32" r="3.1" fill="#2DD4F4" />
+          <circle cx="42.15" cy="21.85" r="8.2" fill="url(#ew-static-blip-glow)" />
+          <circle cx="42.15" cy="21.85" r="4.0" fill="url(#ew-static-blip-core)" />
+        </svg>
+        <span class="relative flex flex-col leading-[0.9] tracking-[-0.02em] font-extrabold pr-1.5">
+          <span class="text-[17px] bg-gradient-to-b from-[#45F3FF] via-[#27C2FA] to-[#3B7BF6] bg-clip-text text-transparent">eBay</span>
+          <span class="text-[17px] bg-gradient-to-b from-white via-[#F0FAFF] to-[#CBEFFF] bg-clip-text text-transparent">Watch</span>
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" class="pointer-events-none absolute -right-0.5 bottom-[5px] w-3.5 h-3.5" aria-hidden="true">
+            <defs>
+              <radialGradient id="ew-static-glint" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95" />
+                <stop offset="35%" stop-color="#BAE6FD" stop-opacity="0.45" />
+                <stop offset="100%" stop-color="#38BDF8" stop-opacity="0" />
+              </radialGradient>
+            </defs>
+            <circle cx="12" cy="12" r="7" fill="url(#ew-static-glint)" />
+            <path d="M12 1L12.55 11.45L23 12L12.55 12.55L12 23L11.45 12.55L1 12L11.45 11.45L12 1Z" fill="#F0FAFF" fill-opacity="0.9" />
+          </svg>
+        </span>
       </a>
       <div class="flex items-center gap-4 text-xs text-slate-400">
         <span id="headerPollInterval" class="font-mono tabular-nums">Interval: 20s</span>
