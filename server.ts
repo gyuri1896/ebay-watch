@@ -7,6 +7,8 @@ import {
   estimateDailyApiCalls,
   getMarketplace,
   MARKETPLACES,
+  type LogEntry,
+  type LogLevel,
   type WatchConfig,
 } from './src/lib/ebayEngine.ts';
 import { WatchDatabase, type WatchInput } from './server/db.ts';
@@ -41,8 +43,25 @@ const pollerState = {
   lastQuotaError: null as string | null,
 };
 
+const MAX_LOG_ENTRIES = 150;
+const logEntries: LogEntry[] = [];
+let nextLogId = 1;
+
 function utcNowIso(): string {
   return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+function recordLog(level: LogLevel, source: string, message: string): void {
+  logEntries.push({
+    id: nextLogId++,
+    timestamp: utcNowIso(),
+    level,
+    source,
+    message: message.slice(0, 500),
+  });
+  if (logEntries.length > MAX_LOG_ENTRIES) {
+    logEntries.splice(0, logEntries.length - MAX_LOG_ENTRIES);
+  }
 }
 
 function sanitizeHeader(value: string, maxLen = 240): string {
@@ -223,6 +242,7 @@ async function pollSingleWatch(watch: WatchConfig): Promise<void> {
   if (!watch.seeded) {
     db.recordSeenItems(watch.id, itemIds);
     db.markWatchSeeded(watch.id);
+    recordLog('INFO', 'poller', `Seeded "${watch.name}" with ${itemIds.length} existing items`);
     console.info(
       JSON.stringify({
         event: 'watch_seeded',
@@ -260,9 +280,15 @@ async function pollSingleWatch(watch: WatchConfig): Promise<void> {
         priority: 4,
       });
       db.recordSeenItems(watch.id, [item.itemId]);
+      recordLog(
+        'INFO',
+        'ntfy',
+        `Alert sent to ntfy/${watch.ntfy_topic} for "${watch.name}" (${priceLabel})`
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       pollerState.lastError = `ntfy delivery failed for '${watch.name}': ${msg}`;
+      recordLog('ERROR', 'ntfy', `Delivery failed for "${watch.name}": ${msg}`);
       console.error(
         JSON.stringify({
           event: 'ntfy_delivery_error',
@@ -285,6 +311,11 @@ async function refreshQuotaFromEbay(): Promise<ReturnType<typeof db.recordQuotaS
       const snapshot = await ebayClient.getRateLimits();
       const saved = db.recordQuotaSnapshot(snapshot);
       pollerState.lastQuotaError = null;
+      recordLog(
+        'INFO',
+        'quota',
+        `Synced ${saved.api_name} quota: ${saved.used_count.toLocaleString()} / ${saved.daily_limit.toLocaleString()} used (${saved.remaining.toLocaleString()} remaining)`
+      );
       console.info(
         JSON.stringify({
           event: 'ebay_quota_synced',
@@ -299,6 +330,7 @@ async function refreshQuotaFromEbay(): Promise<ReturnType<typeof db.recordQuotaS
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       pollerState.lastQuotaError = msg;
+      recordLog('WARNING', 'quota', `Quota sync failed: ${msg}`);
       console.warn(JSON.stringify({ event: 'ebay_quota_sync_failed', error: msg }));
       throw err;
     } finally {
@@ -332,8 +364,15 @@ async function maybeSyncQuota(nowMs: number): Promise<void> {
 async function runPollCycle(): Promise<void> {
   const nowMs = Date.now();
   if (nowMs - pollerState.lastPruneMs >= 3_600_000 || pollerState.lastPruneMs === 0) {
-    db.pruneOldSeenItems(30);
-    db.pruneOldQuotaSnapshots(30);
+    const prunedSeen = db.pruneOldSeenItems(30);
+    const prunedQuota = db.pruneOldQuotaSnapshots(30);
+    if (prunedSeen > 0 || prunedQuota > 0) {
+      recordLog(
+        'INFO',
+        'db',
+        `Pruned old history: ${prunedSeen} seen_items, ${prunedQuota} quota snapshots`
+      );
+    }
     pollerState.lastPruneMs = nowMs;
   }
 
@@ -364,6 +403,7 @@ async function runPollCycle(): Promise<void> {
       cycleError = `Watch #${watch.id} (${watch.name}): ${
         err instanceof Error ? err.message : String(err)
       }`;
+      recordLog('ERROR', 'poller', cycleError);
       console.error(
         JSON.stringify({ event: 'watch_poll_error', watch_id: watch.id, error: cycleError })
       );
@@ -412,6 +452,7 @@ async function startServer(): Promise<void> {
     try {
       const data = parseWatchPayload((req.body || {}) as Record<string, unknown>, true);
       const created = db.createWatch(data);
+      recordLog('INFO', 'watches', `Created watch #${created.id} "${created.name}" (${created.marketplace_id})`);
       res.status(201).json(created);
     } catch (err) {
       res.status(422).json({ detail: err instanceof Error ? err.message : 'Invalid watch payload.' });
@@ -464,6 +505,7 @@ async function startServer(): Promise<void> {
       res.status(404).json({ detail: 'Watch not found.' });
       return;
     }
+    recordLog('INFO', 'watches', `Deleted watch #${watchId}`);
     res.status(204).end();
   });
 
@@ -491,15 +533,20 @@ async function startServer(): Promise<void> {
 
     try {
       const result = await ebayClient.searchWatch(params, 10);
+      recordLog(
+        'INFO',
+        'preview',
+        `Preview "${params.query || params.aspect_filter}" (${params.marketplace_id}): ${result.items.length} shown, ${result.excluded_count} excluded`
+      );
       res.json(result);
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Live eBay Browse API preview failed.';
+      recordLog('ERROR', 'preview', msg);
       if (err instanceof EbayCredentialsMissingError) {
         res.status(503).json({ detail: err.message });
         return;
       }
-      res.status(502).json({
-        detail: err instanceof Error ? err.message : 'Live eBay Browse API preview failed.',
-      });
+      res.status(502).json({ detail: msg });
     }
   });
 
@@ -573,6 +620,29 @@ async function startServer(): Promise<void> {
     });
   });
 
+  app.get('/api/logs', (req: Request, res: Response) => {
+    const rawLimit = Number(req.query.limit ?? 100);
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(MAX_LOG_ENTRIES, Math.floor(rawLimit)))
+      : 100;
+    const rawLevel = String(req.query.level ?? 'ALL').toUpperCase();
+    const filtered =
+      rawLevel === 'INFO' || rawLevel === 'WARNING' || rawLevel === 'ERROR'
+        ? logEntries.filter((entry) => entry.level === rawLevel)
+        : logEntries;
+    const newestFirst = filtered.slice(-limit).reverse();
+    res.json({
+      entries: newestFirst,
+      total: logEntries.length,
+      max_entries: MAX_LOG_ENTRIES,
+    });
+  });
+
+  app.delete('/api/logs', (_req: Request, res: Response) => {
+    logEntries.length = 0;
+    res.status(204).end();
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -588,6 +658,11 @@ async function startServer(): Promise<void> {
     });
   }
 
+  recordLog(
+    'INFO',
+    'server',
+    `Poller started (poll=${POLL_INTERVAL_SECONDS}s, quota_check=${QUOTA_CHECK_INTERVAL_SECONDS}s)`
+  );
   startBackgroundPoller();
 
   const server = app.listen(PORT, '0.0.0.0', () => {

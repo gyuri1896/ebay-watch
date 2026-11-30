@@ -114,6 +114,22 @@ export interface ServerStatus {
   ntfy_configured: boolean;
 }
 
+export type LogLevel = 'INFO' | 'WARNING' | 'ERROR';
+
+export interface LogEntry {
+  id: number;
+  timestamp: string;
+  level: LogLevel;
+  source: string;
+  message: string;
+}
+
+export interface LogsResponse {
+  entries: LogEntry[];
+  total: number;
+  max_entries: number;
+}
+
 const OCR_SWAPS: Record<string, string> = {
   '0': 'O',
   O: '0',
@@ -481,6 +497,39 @@ export function safeExternalUrl(url: string): string | null {
   } catch {
     return null;
   }
+}
+
+const UTC_MONTHS = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+/**
+ * Format an ISO-8601 eBay `itemCreationDate` into a concise UTC display string
+ * (e.g. "30 Nov 2026, 17:42 UTC"). Returns empty string for missing/invalid input.
+ */
+export function formatListingDate(iso: string | null | undefined): string {
+  if (!iso || typeof iso !== 'string') return '';
+  const trimmed = iso.trim();
+  if (!trimmed) return '';
+  const d = new Date(trimmed);
+  if (Number.isNaN(d.getTime())) return '';
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  const mon = UTC_MONTHS[d.getUTCMonth()];
+  const year = d.getUTCFullYear();
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mm = String(d.getUTCMinutes()).padStart(2, '0');
+  return `${day} ${mon} ${year}, ${hh}:${mm} UTC`;
 }
 
 interface RawRateEntry {

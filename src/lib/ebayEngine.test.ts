@@ -9,7 +9,9 @@ import {
   estimateDailyApiCalls,
   filterItemsByTitleRelevance,
   formatAspectFilter,
+  formatListingDate,
   generateTypoVariants,
+  parseRateLimitsResponse,
   safeExternalUrl,
   validateWatchDraft,
   type PreviewItem,
@@ -271,6 +273,7 @@ test('buildDockgeComposeYaml generates paste-only GHCR and direct GitHub URL com
   assert.ok(ghcrYaml.includes('ebay-data:/data'));
   assert.ok(ghcrYaml.includes('"4444:80"'));
   assert.ok(ghcrYaml.includes('EBAY_CLIENT_ID='));
+  assert.ok(ghcrYaml.includes('QUOTA_CHECK_INTERVAL_SECONDS=3600'));
   assert.ok(!ghcrYaml.includes('env_file:'));
   assert.ok(
     ghcrYaml.includes(
@@ -285,6 +288,103 @@ test('buildDockgeComposeYaml generates paste-only GHCR and direct GitHub URL com
   });
   assert.ok(gitYaml.includes('context: https://github.com/GyuriDev/eBay-Watch.git#main'));
   assert.ok(gitYaml.includes('pull_policy: build'));
+});
+
+test('parseRateLimitsResponse extracts buy.browse daily quota with count or remaining fallback', () => {
+  const payload = {
+    rateLimits: [
+      {
+        apiContext: 'sell',
+        apiName: 'inventory',
+        resources: [
+          {
+            name: 'sell.inventory',
+            rates: [{ count: 10, limit: 2000000, remaining: 1999990, reset: '2026-12-01T00:00:00.000Z', timeWindow: 86400 }],
+          },
+        ],
+      },
+      {
+        apiContext: 'buy',
+        apiName: 'browse',
+        resources: [
+          {
+            name: 'buy.browse',
+            rates: [
+              { count: 5, limit: 50, remaining: 45, reset: '2026-11-30T18:01:00.000Z', timeWindow: 60 },
+              { count: 1842, limit: 5000, remaining: 3158, reset: '2026-12-01T00:00:00.000Z', timeWindow: 86400 },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const parsed = parseRateLimitsResponse(payload, '2026-11-30T18:00:00Z');
+  assert.ok(parsed);
+  assert.equal(parsed.api_name, 'buy.browse');
+  assert.equal(parsed.used_count, 1842);
+  assert.equal(parsed.daily_limit, 5000);
+  assert.equal(parsed.remaining, 3158);
+  assert.equal(parsed.time_window_seconds, 86400);
+  assert.equal(parsed.reset_at, '2026-12-01T00:00:00.000Z');
+
+  // When count is omitted, calculate used_count = limit - remaining
+  const noCount = parseRateLimitsResponse({
+    rateLimits: [
+      {
+        apiContext: 'buy',
+        apiName: 'browse',
+        resources: [
+          {
+            name: 'buy.browse',
+            rates: [{ limit: 5000, remaining: 4120, reset: '2026-12-01T00:00:00.000Z', timeWindow: 86400 }],
+          },
+        ],
+      },
+    ],
+  });
+  assert.ok(noCount);
+  assert.equal(noCount.used_count, 880);
+  assert.equal(noCount.remaining, 4120);
+});
+
+test('WatchDatabase persists api_quota_snapshots and prunes stale history while keeping latest row', () => {
+  const db = new WatchDatabase(':memory:');
+  try {
+    db.recordQuotaSnapshot({
+      api_name: 'buy.browse',
+      used_count: 100,
+      daily_limit: 5000,
+      remaining: 4900,
+      reset_at: '2025-01-02T00:00:00Z',
+      time_window_seconds: 86400,
+      fetched_at: '2025-01-01T10:00:00Z',
+    });
+    db.recordQuotaSnapshot({
+      api_name: 'buy.browse',
+      used_count: 250,
+      daily_limit: 5000,
+      remaining: 4750,
+      reset_at: '2025-01-02T00:00:00Z',
+      time_window_seconds: 86400,
+      fetched_at: '2025-01-01T11:00:00Z',
+    });
+
+    const pruned = db.pruneOldQuotaSnapshots(30);
+    assert.equal(pruned, 1, 'Should prune stale older snapshots while preserving the newest snapshot');
+    const latest = db.getLatestQuotaSnapshot();
+    assert.ok(latest);
+    assert.equal(latest.used_count, 250);
+    assert.equal(latest.remaining, 4750);
+  } finally {
+    db.close();
+  }
+});
+
+test('formatListingDate formats valid ISO listing timestamps concisely in UTC', () => {
+  assert.equal(formatListingDate('2026-11-30T17:42:18.000Z'), '30 Nov 2026, 17:42 UTC');
+  assert.equal(formatListingDate(''), '');
+  assert.equal(formatListingDate('not-a-date'), '');
 });
 
 

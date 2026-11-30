@@ -47,6 +47,7 @@ export interface EbayRawItemSummary {
   additionalImages?: Array<{ imageUrl?: string }>;
   itemWebUrl?: string;
   itemCreationDate?: string;
+  itemOriginDate?: string;
 }
 
 const CURRENCY_SYMBOL_MAP = new Map<string, string>(
@@ -104,7 +105,7 @@ export function normalizeEbayItem(
     condition: String(raw.condition || ''),
     thumbnail: normalizeImageUrl(String(rawThumb)),
     itemWebUrl: String(raw.itemWebUrl || ''),
-    itemCreationDate: String(raw.itemCreationDate || ''),
+    itemCreationDate: String(raw.itemCreationDate || raw.itemOriginDate || ''),
     match_source: matchSource,
   };
 }

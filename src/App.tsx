@@ -15,6 +15,7 @@ import { WatchesList } from './components/WatchesList';
 import { ProjectFilesView } from './components/ProjectFilesView';
 import { DeployGuideView } from './components/DeployGuideView';
 import { BrandLogo } from './components/BrandLogo';
+import { LogsPanel } from './components/LogsPanel';
 
 type ActiveTab = 'monitor' | 'files' | 'deploy';
 
@@ -442,7 +443,7 @@ export default function App() {
               />
             </div>
 
-            <div className="lg:col-span-5">
+            <div className="lg:col-span-5 flex flex-col gap-6">
               <WatchesList
                 watches={watches}
                 isLoading={watchesLoading}
@@ -453,6 +454,7 @@ export default function App() {
                 onTestPush={(w) => void handleTestPush(w)}
                 onDelete={(w) => void handleDeleteWatch(w)}
               />
+              <LogsPanel />
             </div>
           </div>
         )}

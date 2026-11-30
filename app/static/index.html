@@ -393,26 +393,60 @@
       </section>
     </div>
 
-    <!-- Right Column: Active Watches List -->
-    <aside class="lg:col-span-5 bg-[#111827] border border-slate-800 rounded-xl p-5 sm:p-6">
-      <div class="flex items-center justify-between gap-4 pb-4 border-b border-slate-800">
-        <div>
-          <h2 class="text-base font-semibold text-white">Saved Watches</h2>
-          <p class="text-xs text-slate-400 mt-0.5">First poll seeds seen items silently to prevent initial alert floods.</p>
+    <!-- Right Column: Active Watches List & Lightweight Logs -->
+    <div class="lg:col-span-5 flex flex-col gap-6">
+      <aside class="bg-[#111827] border border-slate-800 rounded-xl p-5 sm:p-6">
+        <div class="flex items-center justify-between gap-4 pb-4 border-b border-slate-800">
+          <div>
+            <h2 class="text-base font-semibold text-white">Saved Watches</h2>
+            <p class="text-xs text-slate-400 mt-0.5">First poll seeds seen items silently to prevent initial alert floods.</p>
+          </div>
+          <button
+            id="refreshBtn"
+            type="button"
+            class="px-3 py-1.5 text-xs font-medium text-slate-300 border border-slate-700 rounded-lg hover:bg-slate-800 transition-colors"
+          >
+            Refresh
+          </button>
         </div>
-        <button
-          id="refreshBtn"
-          type="button"
-          class="px-3 py-1.5 text-xs font-medium text-slate-300 border border-slate-700 rounded-lg hover:bg-slate-800 transition-colors"
-        >
-          Refresh
-        </button>
-      </div>
 
-      <div id="watchesList" class="mt-4 divide-y divide-slate-800">
-        <p class="text-sm text-slate-400 py-8 text-center">Loading watches...</p>
-      </div>
-    </aside>
+        <div id="watchesList" class="mt-4 divide-y divide-slate-800">
+          <p class="text-sm text-slate-400 py-8 text-center">Loading watches...</p>
+        </div>
+      </aside>
+
+      <!-- Lightweight Collapsible Activity Logs -->
+      <section aria-label="Activity Logs" class="bg-[#111827] border border-slate-800 rounded-xl p-5 sm:p-6">
+        <div class="flex items-center justify-between gap-3">
+          <button id="logsToggleBtn" type="button" aria-expanded="false" class="text-left min-w-0">
+            <h2 class="text-sm font-semibold text-white">Activity Logs</h2>
+            <p class="text-xs text-slate-400 truncate">In-memory ring buffer (last 150 events, zero disk write)</p>
+          </button>
+          <button id="logsToggleActionBtn" type="button" class="px-2.5 py-1 text-xs font-medium text-slate-300 border border-slate-700 rounded-md hover:bg-slate-800 transition-colors shrink-0">
+            Show
+          </button>
+        </div>
+
+        <div id="logsBody" class="hidden mt-4 pt-4 border-t border-slate-800 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-1" role="group" aria-label="Filter log level">
+              <button type="button" data-log-level="ALL" class="log-level-btn px-2 py-1 text-[11px] font-medium rounded border bg-sky-600/20 border-sky-500/60 text-sky-200">All</button>
+              <button type="button" data-log-level="INFO" class="log-level-btn px-2 py-1 text-[11px] font-medium rounded border border-slate-700/80 text-slate-400 hover:text-slate-200">Info</button>
+              <button type="button" data-log-level="WARNING" class="log-level-btn px-2 py-1 text-[11px] font-medium rounded border border-slate-700/80 text-slate-400 hover:text-slate-200">Warn</button>
+              <button type="button" data-log-level="ERROR" class="log-level-btn px-2 py-1 text-[11px] font-medium rounded border border-slate-700/80 text-slate-400 hover:text-slate-200">Error</button>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <span id="logsCount" class="text-[11px] font-mono tabular-nums text-slate-500 mr-1">0/0</span>
+              <button id="logsRefreshBtn" type="button" class="px-2 py-1 text-[11px] font-medium text-slate-300 border border-slate-700 rounded hover:bg-slate-800">Refresh</button>
+              <button id="logsClearBtn" type="button" class="px-2 py-1 text-[11px] font-medium text-slate-400 border border-slate-700 rounded hover:text-rose-300 hover:border-rose-900/70">Clear</button>
+            </div>
+          </div>
+          <div id="logsList" class="max-h-72 overflow-y-auto rounded-lg bg-[#0B0F17] border border-slate-800 divide-y divide-slate-800/70 font-mono text-[11px]">
+            <p class="text-xs font-sans text-slate-500 py-6 text-center">Loading logs...</p>
+          </div>
+        </div>
+      </section>
+    </div>
   </main>
 
   <script>
@@ -548,6 +582,20 @@
       return '<span class="text-xs font-semibold text-sky-300">Normal</span>';
     }
 
+    const UTC_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+    function formatListingDate(iso) {
+      if (!iso) return '';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '';
+      const day = String(d.getUTCDate()).padStart(2, '0');
+      const mon = UTC_MONTHS[d.getUTCMonth()];
+      const year = d.getUTCFullYear();
+      const hh = String(d.getUTCHours()).padStart(2, '0');
+      const mm = String(d.getUTCMinutes()).padStart(2, '0');
+      return `${day} ${mon} ${year}, ${hh}:${mm} UTC`;
+    }
+
     function renderPreview(data) {
       const items = data.items || [];
       const excluded = data.excluded_count || 0;
@@ -574,6 +622,10 @@
         const symbol = Object.values(state.marketplaceMap).find((m) => m.currency === item.currency)?.symbol || fallbackSymbol;
         const priceStr = item.price ? `${symbol}${item.price} ${item.currency}` : 'Price N/A';
         const optionsText = (item.buyingOptions || []).join(' / ') || 'Listing';
+        const listedStr = formatListingDate(item.itemCreationDate);
+        const bidStr = typeof item.bidCount === 'number'
+          ? `<span aria-hidden="true">·</span><span class="font-mono tabular-nums text-slate-300">${item.bidCount} ${item.bidCount === 1 ? 'bid' : 'bids'}</span>`
+          : '';
         const thumbHtml = thumb
           ? `<img src="${escapeHtml(thumb)}" alt="" referrerpolicy="no-referrer" class="w-16 h-16 rounded-lg object-cover bg-slate-900 shrink-0" onerror="this.style.display='none'" />`
           : `<div class="w-16 h-16 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-center text-[10px] font-mono text-slate-500 shrink-0">NO IMG</div>`;
@@ -590,8 +642,10 @@
               </div>
               <div class="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-400">
                 ${sourceBadgeHtml(item.match_source)}
+                ${listedStr ? `<span aria-hidden="true">·</span><span title="${escapeHtml(item.itemCreationDate || '')}" class="font-mono tabular-nums text-slate-300">Listed ${escapeHtml(listedStr)}</span>` : ''}
                 <span aria-hidden="true">·</span>
                 <span>${escapeHtml(optionsText)}</span>
+                ${bidStr}
                 ${item.condition ? `<span aria-hidden="true">·</span><span>${escapeHtml(item.condition)}</span>` : ''}
               </div>
             </div>
@@ -753,6 +807,67 @@
     $('cancelEditBtn').addEventListener('click', resetForm);
     $('refreshBtn').addEventListener('click', () => { fetchWatches(); fetchStatus(); });
     $('refreshQuotaBtn').addEventListener('click', refreshQuotaNow);
+
+    let logsOpen = false;
+    let logsLevel = 'ALL';
+    let logsTimer = null;
+
+    async function fetchLogs() {
+      try {
+        const res = await fetch(`/api/logs?limit=100&level=${encodeURIComponent(logsLevel)}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        const entries = data.entries || [];
+        $('logsCount').textContent = `${entries.length}/${data.total || 0}`;
+        if (!entries.length) {
+          $('logsList').innerHTML = '<p class="text-xs font-sans text-slate-500 py-6 text-center">No log entries match this filter yet.</p>';
+          return;
+        }
+        $('logsList').innerHTML = entries.map((e) => {
+          const tsMatch = String(e.timestamp || '').match(/T(\d{2}:\d{2}:\d{2})/);
+          const ts = tsMatch ? tsMatch[1] : String(e.timestamp || '');
+          const lvl = e.level === 'WARNING' ? 'WARN' : String(e.level || 'INFO');
+          const cls = e.level === 'ERROR' ? 'text-rose-400' : e.level === 'WARNING' ? 'text-amber-300' : 'text-sky-400';
+          return `<div class="px-3 py-2 flex items-start gap-2.5 leading-relaxed"><span class="text-slate-500 tabular-nums shrink-0" title="${escapeHtml(e.timestamp || '')}">${escapeHtml(ts)}</span><span class="font-semibold shrink-0 w-10 ${cls}">${escapeHtml(lvl)}</span><span class="text-slate-400 shrink-0">[${escapeHtml(e.source || 'app')}]</span><span class="text-slate-200 break-words min-w-0">${escapeHtml(e.message || '')}</span></div>`;
+        }).join('');
+      } catch (err) {
+        // Ignore transient network errors
+      }
+    }
+
+    function toggleLogsPanel() {
+      logsOpen = !logsOpen;
+      $('logsBody').classList.toggle('hidden', !logsOpen);
+      $('logsToggleBtn').setAttribute('aria-expanded', String(logsOpen));
+      $('logsToggleActionBtn').textContent = logsOpen ? 'Hide' : 'Show';
+      if (logsOpen) {
+        fetchLogs();
+        if (!logsTimer) logsTimer = setInterval(fetchLogs, 10000);
+      } else if (logsTimer) {
+        clearInterval(logsTimer);
+        logsTimer = null;
+      }
+    }
+
+    $('logsToggleBtn').addEventListener('click', toggleLogsPanel);
+    $('logsToggleActionBtn').addEventListener('click', toggleLogsPanel);
+    $('logsRefreshBtn').addEventListener('click', fetchLogs);
+    $('logsClearBtn').addEventListener('click', async () => {
+      const res = await fetch('/api/logs', { method: 'DELETE' });
+      if (res.ok) fetchLogs();
+    });
+    document.querySelectorAll('.log-level-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        logsLevel = btn.dataset.logLevel || 'ALL';
+        document.querySelectorAll('.log-level-btn').forEach((b) => {
+          const active = b.dataset.logLevel === logsLevel;
+          b.className = active
+            ? 'log-level-btn px-2 py-1 text-[11px] font-medium rounded border bg-sky-600/20 border-sky-500/60 text-sky-200'
+            : 'log-level-btn px-2 py-1 text-[11px] font-medium rounded border border-slate-700/80 text-slate-400 hover:text-slate-200';
+        });
+        fetchLogs();
+      });
+    });
 
     $('previewBtn').addEventListener('click', async () => {
       $('formError').classList.add('hidden');

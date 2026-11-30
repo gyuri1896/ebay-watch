@@ -6,9 +6,11 @@ import asyncio
 import logging
 import os
 import re
+from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import urlparse
 
@@ -37,6 +39,61 @@ logging.basicConfig(
     format="%(asctime)s level=%(levelname)s logger=%(name)s msg=%(message)s",
 )
 logger = logging.getLogger("ebay_monitor.main")
+
+MAX_LOG_ENTRIES = 150
+
+
+class _RingBufferLogHandler(logging.Handler):
+    """Featherweight in-memory ring buffer capturing ebay_monitor logs without disk I/O."""
+
+    def __init__(self, maxlen: int = MAX_LOG_ENTRIES) -> None:
+        super().__init__()
+        self._lock = Lock()
+        self._entries: deque[dict[str, Any]] = deque(maxlen=maxlen)
+        self._next_id = 1
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            level = record.levelname.upper()
+            if level not in {"INFO", "WARNING", "ERROR"}:
+                level = "ERROR" if record.levelno >= logging.ERROR else (
+                    "WARNING" if record.levelno >= logging.WARNING else "INFO"
+                )
+            source = record.name.split(".")[-1] if record.name else "app"
+            entry = {
+                "id": 0,
+                "timestamp": datetime.fromtimestamp(
+                    record.created, tz=timezone.utc
+                ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "level": level,
+                "source": source,
+                "message": self.format(record)[:500],
+            }
+            with self._lock:
+                entry["id"] = self._next_id
+                self._next_id += 1
+                self._entries.append(entry)
+        except Exception:
+            pass
+
+    def list_entries(self, limit: int = 100, level: str = "ALL") -> tuple[list[dict[str, Any]], int]:
+        with self._lock:
+            all_entries = list(self._entries)
+        total = len(all_entries)
+        if level in {"INFO", "WARNING", "ERROR"}:
+            filtered = [e for e in all_entries if e["level"] == level]
+        else:
+            filtered = all_entries
+        return list(reversed(filtered[-limit:])), total
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+_log_buffer = _RingBufferLogHandler(maxlen=MAX_LOG_ENTRIES)
+_log_buffer.setFormatter(logging.Formatter("%(message)s"))
+logging.getLogger("ebay_monitor").addHandler(_log_buffer)
 
 POLL_INTERVAL_SECONDS = max(5, int(os.getenv("POLL_INTERVAL_SECONDS", "20")))
 QUOTA_CHECK_INTERVAL_SECONDS = max(
@@ -641,3 +698,20 @@ async def api_status() -> dict[str, Any]:
         "estimated_daily_calls": estimated_daily,
         "last_error": poller_state.last_error,
     }
+
+
+@app.get("/api/logs")
+async def api_get_logs(limit: int = 100, level: str = "ALL") -> dict[str, Any]:
+    clamped = max(1, min(MAX_LOG_ENTRIES, int(limit)))
+    normalized_level = (level or "ALL").strip().upper()
+    entries, total = _log_buffer.list_entries(limit=clamped, level=normalized_level)
+    return {
+        "entries": entries,
+        "total": total,
+        "max_entries": MAX_LOG_ENTRIES,
+    }
+
+
+@app.delete("/api/logs", status_code=status.HTTP_204_NO_CONTENT)
+async def api_clear_logs() -> None:
+    _log_buffer.clear()

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { AlertCircle, ExternalLink, ImageOff } from 'lucide-react';
 import {
+  formatListingDate,
   safeExternalUrl,
   type MatchSource,
   type PreviewItem,
@@ -164,6 +165,7 @@ export function PreviewPanel({ preview, isLoading, error }: PreviewPanelProps) {
             <div data-testid="preview-list" className="divide-y divide-slate-800">
               {preview.items.map((item) => {
                 const href = safeExternalUrl(item.itemWebUrl) ?? '#';
+                const listedDate = formatListingDate(item.itemCreationDate);
                 return (
                   <article
                     key={item.itemId}
@@ -200,6 +202,18 @@ export function PreviewPanel({ preview, isLoading, error }: PreviewPanelProps) {
 
                       <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-400">
                         <MatchSourceBadge source={item.match_source} />
+                        {listedDate && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              data-testid="preview-item-date"
+                              title={item.itemCreationDate}
+                              className="font-mono tabular-nums text-slate-300"
+                            >
+                              Listed {listedDate}
+                            </span>
+                          </>
+                        )}
                         {item.buyingOptions.length > 0 && (
                           <>
                             <span aria-hidden="true">·</span>

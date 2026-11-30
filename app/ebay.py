@@ -383,7 +383,7 @@ def normalize_item(raw: dict[str, Any], match_source: str) -> dict[str, Any]:
         "condition": str(raw.get("condition") or ""),
         "thumbnail": thumbnail,
         "itemWebUrl": str(raw.get("itemWebUrl") or ""),
-        "itemCreationDate": str(raw.get("itemCreationDate") or ""),
+        "itemCreationDate": str(raw.get("itemCreationDate") or raw.get("itemOriginDate") or ""),
         "match_source": match_source,
     }
 
