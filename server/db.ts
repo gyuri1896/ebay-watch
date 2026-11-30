@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { WatchConfig } from '../src/lib/ebayEngine.ts';
+import type { ApiQuotaSnapshot, WatchConfig } from '../src/lib/ebayEngine.ts';
 
 export interface WatchInput {
   name: string;
@@ -117,6 +117,20 @@ export class WatchDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_seen_items_seen_at
         ON seen_items (seen_at);
+
+      CREATE TABLE IF NOT EXISTS api_quota_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        api_name TEXT NOT NULL,
+        used_count INTEGER NOT NULL,
+        daily_limit INTEGER NOT NULL,
+        remaining INTEGER NOT NULL,
+        reset_at TEXT NOT NULL DEFAULT '',
+        time_window_seconds INTEGER NOT NULL DEFAULT 86400,
+        fetched_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_api_quota_snapshots_fetched_at
+        ON api_quota_snapshots (fetched_at);
     `);
   }
 
@@ -268,6 +282,74 @@ export class WatchDatabase {
       .replace(/\.\d{3}Z$/, 'Z');
     const info = this.db
       .prepare('DELETE FROM seen_items WHERE seen_at < ?')
+      .run(cutoff);
+    return Number(info.changes);
+  }
+
+  recordQuotaSnapshot(snapshot: Omit<ApiQuotaSnapshot, 'id'>): ApiQuotaSnapshot {
+    const fetchedAt = snapshot.fetched_at || utcNowIso();
+    const info = this.db
+      .prepare(`
+        INSERT INTO api_quota_snapshots (
+          api_name, used_count, daily_limit, remaining, reset_at, time_window_seconds, fetched_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        snapshot.api_name,
+        Math.max(0, Math.round(snapshot.used_count)),
+        Math.max(1, Math.round(snapshot.daily_limit)),
+        Math.max(0, Math.round(snapshot.remaining)),
+        snapshot.reset_at || '',
+        Math.max(1, Math.round(snapshot.time_window_seconds || 86400)),
+        fetchedAt
+      );
+    return {
+      ...snapshot,
+      id: Number(info.lastInsertRowid),
+      fetched_at: fetchedAt,
+    };
+  }
+
+  getLatestQuotaSnapshot(): ApiQuotaSnapshot | null {
+    const row = this.db
+      .prepare(
+        'SELECT id, api_name, used_count, daily_limit, remaining, reset_at, time_window_seconds, fetched_at FROM api_quota_snapshots ORDER BY id DESC LIMIT 1'
+      )
+      .get() as
+      | {
+          id: number;
+          api_name: string;
+          used_count: number;
+          daily_limit: number;
+          remaining: number;
+          reset_at: string;
+          time_window_seconds: number;
+          fetched_at: string;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      id: Number(row.id),
+      api_name: String(row.api_name),
+      used_count: Number(row.used_count),
+      daily_limit: Number(row.daily_limit),
+      remaining: Number(row.remaining),
+      reset_at: String(row.reset_at || ''),
+      time_window_seconds: Number(row.time_window_seconds || 86400),
+      fetched_at: String(row.fetched_at),
+    };
+  }
+
+  pruneOldQuotaSnapshots(days = 30): number {
+    const cutoff = new Date(Date.now() - days * 86_400_000)
+      .toISOString()
+      .replace(/\.\d{3}Z$/, 'Z');
+    const info = this.db
+      .prepare(`
+        DELETE FROM api_quota_snapshots
+        WHERE fetched_at < ?
+          AND id NOT IN (SELECT id FROM api_quota_snapshots ORDER BY id DESC LIMIT 1)
+      `)
       .run(cutoff);
     return Number(info.changes);
   }

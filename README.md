@@ -57,6 +57,7 @@ services:
       - NTFY_TOKEN=
       - NTFY_INTERNAL_URL=http://ntfy:80
       - POLL_INTERVAL_SECONDS=20
+      - QUOTA_CHECK_INTERVAL_SECONDS=3600
       - DB_PATH=/data/ebay_monitor.db
       - LOG_LEVEL=INFO
       - TZ=Europe/London

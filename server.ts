@@ -21,6 +21,10 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const POLL_INTERVAL_SECONDS = Math.max(5, Number(process.env.POLL_INTERVAL_SECONDS || 20));
+const QUOTA_CHECK_INTERVAL_SECONDS = Math.max(
+  60,
+  Number(process.env.QUOTA_CHECK_INTERVAL_SECONDS || 3600)
+);
 const TOPIC_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
 const ALLOWED_MARKETPLACES = new Set(MARKETPLACES.map((m) => m.id));
 const ALLOWED_BUYING_OPTIONS = new Set(['FIXED_PRICE', 'AUCTION', 'BEST_OFFER']);
@@ -33,6 +37,8 @@ const pollerState = {
   lastPollAt: null as string | null,
   lastError: null as string | null,
   lastPruneMs: 0,
+  lastQuotaAttemptMs: 0,
+  lastQuotaError: null as string | null,
 };
 
 function utcNowIso(): string {
@@ -269,12 +275,69 @@ async function pollSingleWatch(watch: WatchConfig): Promise<void> {
   }
 }
 
+let activeQuotaRefresh: Promise<ReturnType<typeof db.recordQuotaSnapshot>> | null = null;
+
+async function refreshQuotaFromEbay(): Promise<ReturnType<typeof db.recordQuotaSnapshot>> {
+  if (activeQuotaRefresh) return activeQuotaRefresh;
+  activeQuotaRefresh = (async () => {
+    pollerState.lastQuotaAttemptMs = Date.now();
+    try {
+      const snapshot = await ebayClient.getRateLimits();
+      const saved = db.recordQuotaSnapshot(snapshot);
+      pollerState.lastQuotaError = null;
+      console.info(
+        JSON.stringify({
+          event: 'ebay_quota_synced',
+          api_name: saved.api_name,
+          used_count: saved.used_count,
+          daily_limit: saved.daily_limit,
+          remaining: saved.remaining,
+          reset_at: saved.reset_at,
+        })
+      );
+      return saved;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      pollerState.lastQuotaError = msg;
+      console.warn(JSON.stringify({ event: 'ebay_quota_sync_failed', error: msg }));
+      throw err;
+    } finally {
+      activeQuotaRefresh = null;
+    }
+  })();
+  return activeQuotaRefresh;
+}
+
+async function maybeSyncQuota(nowMs: number): Promise<void> {
+  if (!ebayClient.isConfigured()) return;
+  const intervalMs = QUOTA_CHECK_INTERVAL_SECONDS * 1000;
+  if (pollerState.lastQuotaAttemptMs > 0 && nowMs - pollerState.lastQuotaAttemptMs < intervalMs) {
+    return;
+  }
+  const latest = db.getLatestQuotaSnapshot();
+  if (latest?.fetched_at) {
+    const latestMs = Date.parse(latest.fetched_at);
+    if (Number.isFinite(latestMs) && nowMs - latestMs < intervalMs) {
+      pollerState.lastQuotaAttemptMs = latestMs;
+      return;
+    }
+  }
+  try {
+    await refreshQuotaFromEbay();
+  } catch {
+    // Error is recorded in pollerState.lastQuotaError; keep poller running.
+  }
+}
+
 async function runPollCycle(): Promise<void> {
   const nowMs = Date.now();
   if (nowMs - pollerState.lastPruneMs >= 3_600_000 || pollerState.lastPruneMs === 0) {
     db.pruneOldSeenItems(30);
+    db.pruneOldQuotaSnapshots(30);
     pollerState.lastPruneMs = nowMs;
   }
+
+  await maybeSyncQuota(nowMs);
 
   const enabledWatches = db.listWatches(true);
   if (enabledWatches.length === 0) {
@@ -468,17 +531,41 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.post('/api/quota/refresh', async (_req: Request, res: Response) => {
+    try {
+      const snapshot = await refreshQuotaFromEbay();
+      res.json(snapshot);
+    } catch (err) {
+      if (err instanceof EbayCredentialsMissingError) {
+        res.status(503).json({ detail: err.message });
+        return;
+      }
+      res.status(502).json({
+        detail: err instanceof Error ? err.message : 'Failed to fetch eBay API rate limits.',
+      });
+    }
+  });
+
   app.get('/api/status', (_req: Request, res: Response) => {
     const watches = db.listWatches();
     const activeCount = watches.filter((w) => w.enabled).length;
+    const latestQuota = db.getLatestQuotaSnapshot();
+    const apiCalls24h = latestQuota ? latestQuota.used_count : ebayClient.getApiCalls24h();
+    const apiDailyLimit = latestQuota ? latestQuota.daily_limit : DAILY_API_LIMIT;
     res.json({
       poller_running: pollerState.running,
       poll_interval_seconds: POLL_INTERVAL_SECONDS,
+      quota_check_interval_seconds: QUOTA_CHECK_INTERVAL_SECONDS,
       active_watches: activeCount,
       total_watches: watches.length,
       last_poll_at: pollerState.lastPollAt,
-      api_calls_24h: ebayClient.getApiCalls24h(),
-      api_daily_limit: DAILY_API_LIMIT,
+      api_calls_24h: apiCalls24h,
+      api_daily_limit: apiDailyLimit,
+      api_remaining: latestQuota ? latestQuota.remaining : null,
+      api_quota_reset_at: latestQuota ? latestQuota.reset_at : null,
+      api_quota_fetched_at: latestQuota ? latestQuota.fetched_at : null,
+      api_quota_source: latestQuota ? 'ebay_api' : 'local_fallback',
+      api_quota_error: pollerState.lastQuotaError,
       estimated_daily_calls: estimateDailyApiCalls(watches, POLL_INTERVAL_SECONDS),
       last_error: pollerState.lastError,
       ebay_configured: ebayClient.isConfigured(),

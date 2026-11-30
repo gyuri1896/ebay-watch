@@ -39,6 +39,9 @@ logging.basicConfig(
 logger = logging.getLogger("ebay_monitor.main")
 
 POLL_INTERVAL_SECONDS = max(5, int(os.getenv("POLL_INTERVAL_SECONDS", "20")))
+QUOTA_CHECK_INTERVAL_SECONDS = max(
+    60, int(os.getenv("QUOTA_CHECK_INTERVAL_SECONDS", "3600"))
+)
 NTFY_INTERNAL_URL = os.getenv("NTFY_INTERNAL_URL", "http://ntfy:80").rstrip("/")
 NTFY_TOKEN = os.getenv("NTFY_TOKEN", "").strip()
 STATIC_INDEX_PATH = Path(__file__).resolve().parent / "static" / "index.html"
@@ -243,6 +246,9 @@ class PollerState:
         self.last_poll_at: str | None = None
         self.last_error: str | None = None
         self.last_prune_at: float = 0.0
+        self.last_quota_attempt_epoch: float = 0.0
+        self.last_quota_error: str | None = None
+        self.quota_lock: asyncio.Lock = asyncio.Lock()
         self.task: asyncio.Task[None] | None = None
 
 
@@ -250,6 +256,58 @@ db = Database()
 ebay_client = EbayBrowseClient()
 ntfy_http = httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0))
 poller_state = PollerState()
+
+
+async def refresh_quota_from_ebay() -> dict[str, Any]:
+    """Fetch real API usage via eBay getRateLimits and persist to SQLite."""
+    async with poller_state.quota_lock:
+        poller_state.last_quota_attempt_epoch = datetime.now(timezone.utc).timestamp()
+        try:
+            snapshot = await ebay_client.get_rate_limits()
+            saved = await asyncio.to_thread(db.record_quota_snapshot, snapshot)
+            poller_state.last_quota_error = None
+            logger.info(
+                "ebay_quota_synced api=%s used=%s limit=%s remaining=%s reset=%s",
+                saved["api_name"],
+                saved["used_count"],
+                saved["daily_limit"],
+                saved["remaining"],
+                saved["reset_at"],
+            )
+            return saved
+        except Exception as exc:
+            poller_state.last_quota_error = str(exc)
+            logger.warning("ebay_quota_sync_failed error=%s", exc)
+            raise
+
+
+async def maybe_sync_quota() -> None:
+    """Sync eBay rate limits on startup (if stale) and every QUOTA_CHECK_INTERVAL_SECONDS."""
+    if not ebay_client.client_id or not ebay_client.client_secret:
+        return
+    now_epoch = datetime.now(timezone.utc).timestamp()
+    if (
+        poller_state.last_quota_attempt_epoch > 0
+        and (now_epoch - poller_state.last_quota_attempt_epoch) < QUOTA_CHECK_INTERVAL_SECONDS
+    ):
+        return
+
+    latest = await asyncio.to_thread(db.get_latest_quota_snapshot)
+    if latest and latest.get("fetched_at"):
+        try:
+            latest_dt = datetime.fromisoformat(latest["fetched_at"].replace("Z", "+00:00"))
+            latest_epoch = latest_dt.timestamp()
+            if (now_epoch - latest_epoch) < QUOTA_CHECK_INTERVAL_SECONDS:
+                poller_state.last_quota_attempt_epoch = latest_epoch
+                return
+        except ValueError:
+            pass
+
+    try:
+        await refresh_quota_from_ebay()
+    except Exception:
+        # Failure is captured in poller_state.last_quota_error without stopping watch polling.
+        pass
 
 
 async def send_ntfy_alert(
@@ -376,15 +434,22 @@ async def poll_loop() -> None:
         while True:
             cycle_start = asyncio.get_running_loop().time()
 
-            # Prune seen_items older than 30 days once per hour
+            # Prune seen_items & api_quota_snapshots older than 30 days once per hour
             if cycle_start - poller_state.last_prune_at >= 3600 or poller_state.last_prune_at == 0:
                 try:
                     pruned = await asyncio.to_thread(db.prune_old_seen_items, 30)
+                    pruned_quota = await asyncio.to_thread(db.prune_old_quota_snapshots, 30)
                     poller_state.last_prune_at = cycle_start
-                    if pruned:
-                        logger.info("pruned_seen_items count=%s", pruned)
+                    if pruned or pruned_quota:
+                        logger.info(
+                            "pruned_history seen_items=%s quota_snapshots=%s",
+                            pruned,
+                            pruned_quota,
+                        )
                 except Exception as exc:
                     logger.warning("prune_failed error=%s", exc)
+
+            await maybe_sync_quota()
 
             try:
                 enabled_watches = await asyncio.to_thread(db.list_watches, True)
@@ -530,19 +595,49 @@ async def api_test_notify(payload: TestNotifyRequest) -> dict[str, str]:
         raise HTTPException(status_code=502, detail=f"Failed to send ntfy push: {exc}") from exc
 
 
+@app.post("/api/quota/refresh")
+async def api_refresh_quota() -> dict[str, Any]:
+    """Query eBay Developer Analytics getRateLimits on demand and persist in SQLite."""
+    try:
+        return await refresh_quota_from_ebay()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"eBay Developer Analytics API returned HTTP {exc.response.status_code}",
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to fetch eBay API rate limits: {exc}",
+        ) from exc
+
+
 @app.get("/api/status")
 async def api_status() -> dict[str, Any]:
     watches = await asyncio.to_thread(db.list_watches)
+    latest_quota = await asyncio.to_thread(db.get_latest_quota_snapshot)
     active_count = sum(1 for w in watches if w["enabled"])
     estimated_daily = estimate_daily_api_calls(watches, POLL_INTERVAL_SECONDS)
+    api_calls_24h = (
+        latest_quota["used_count"] if latest_quota else ebay_client.get_api_calls_24h()
+    )
+    api_daily_limit = latest_quota["daily_limit"] if latest_quota else DAILY_API_LIMIT
     return {
         "poller_running": poller_state.running,
         "poll_interval_seconds": POLL_INTERVAL_SECONDS,
+        "quota_check_interval_seconds": QUOTA_CHECK_INTERVAL_SECONDS,
         "active_watches": active_count,
         "total_watches": len(watches),
         "last_poll_at": poller_state.last_poll_at,
-        "api_calls_24h": ebay_client.get_api_calls_24h(),
-        "api_daily_limit": DAILY_API_LIMIT,
+        "api_calls_24h": api_calls_24h,
+        "api_daily_limit": api_daily_limit,
+        "api_remaining": latest_quota["remaining"] if latest_quota else None,
+        "api_quota_reset_at": latest_quota["reset_at"] if latest_quota else None,
+        "api_quota_fetched_at": latest_quota["fetched_at"] if latest_quota else None,
+        "api_quota_source": "ebay_api" if latest_quota else "local_fallback",
+        "api_quota_error": poller_state.last_quota_error,
         "estimated_daily_calls": estimated_daily,
         "last_error": poller_state.last_error,
     }

@@ -50,6 +50,7 @@ export default function App() {
   const [preview, setPreview] = useState<PreviewResponse | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [isPreviewLoading, setIsPreviewLoading] = useState<boolean>(false);
+  const [isRefreshingQuota, setIsRefreshingQuota] = useState<boolean>(false);
   const [toast, setToast] = useState<NotificationToast | null>(null);
 
   const pushToast = useCallback((next: Omit<NotificationToast, 'id'>) => {
@@ -66,6 +67,37 @@ export default function App() {
       // Keep previous status if transient network error
     }
   }, []);
+
+  const handleRefreshQuota = useCallback(async () => {
+    setIsRefreshingQuota(true);
+    try {
+      const res = await fetch('/api/quota/refresh', { method: 'POST' });
+      if (!res.ok) {
+        const msg = await parseErrorDetail(res, 'Could not refresh eBay API quota.');
+        pushToast({ title: 'Quota refresh failed', body: msg, tone: 'error' });
+        return;
+      }
+      const snap = (await res.json()) as {
+        used_count: number;
+        daily_limit: number;
+        remaining: number;
+      };
+      await fetchStatus();
+      pushToast({
+        title: 'eBay API quota synced',
+        body: `${snap.used_count.toLocaleString()} / ${snap.daily_limit.toLocaleString()} used (${snap.remaining.toLocaleString()} remaining).`,
+        tone: 'info',
+      });
+    } catch (err) {
+      pushToast({
+        title: 'Quota refresh failed',
+        body: err instanceof Error ? err.message : 'Network error.',
+        tone: 'error',
+      });
+    } finally {
+      setIsRefreshingQuota(false);
+    }
+  }, [fetchStatus, pushToast]);
 
   const fetchWatches = useCallback(async () => {
     try {
@@ -380,7 +412,11 @@ export default function App() {
       </header>
 
       {/* Live Top Status Bar */}
-      <StatusBar status={serverStatus} />
+      <StatusBar
+        status={serverStatus}
+        isRefreshingQuota={isRefreshingQuota}
+        onRefreshQuota={() => void handleRefreshQuota()}
+      />
 
       {/* Main Content */}
       <main className="flex-1 max-w-[1400px] w-full mx-auto px-4 sm:px-6 py-6">

@@ -76,6 +76,20 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_seen_items_seen_at
                     ON seen_items (seen_at);
+
+                CREATE TABLE IF NOT EXISTS api_quota_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    api_name TEXT NOT NULL,
+                    used_count INTEGER NOT NULL,
+                    daily_limit INTEGER NOT NULL,
+                    remaining INTEGER NOT NULL,
+                    reset_at TEXT NOT NULL DEFAULT '',
+                    time_window_seconds INTEGER NOT NULL DEFAULT 86400,
+                    fetched_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_api_quota_snapshots_fetched_at
+                    ON api_quota_snapshots (fetched_at);
                 """
             )
 
@@ -260,6 +274,84 @@ class Database:
         with self._connect() as conn:
             cur = conn.execute(
                 "DELETE FROM seen_items WHERE seen_at < ?",
+                (cutoff,),
+            )
+            return cur.rowcount
+
+    def record_quota_snapshot(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+        fetched_at = snapshot.get("fetched_at") or _utc_now_iso()
+        api_name = str(snapshot.get("api_name") or "buy.browse")
+        used_count = max(0, int(snapshot.get("used_count") or 0))
+        daily_limit = max(1, int(snapshot.get("daily_limit") or 5000))
+        remaining = max(0, int(snapshot.get("remaining") or 0))
+        reset_at = str(snapshot.get("reset_at") or "")
+        time_window_seconds = max(1, int(snapshot.get("time_window_seconds") or 86400))
+
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO api_quota_snapshots (
+                    api_name, used_count, daily_limit, remaining,
+                    reset_at, time_window_seconds, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    api_name,
+                    used_count,
+                    daily_limit,
+                    remaining,
+                    reset_at,
+                    time_window_seconds,
+                    fetched_at,
+                ),
+            )
+            row_id = int(cur.lastrowid)
+        return {
+            "id": row_id,
+            "api_name": api_name,
+            "used_count": used_count,
+            "daily_limit": daily_limit,
+            "remaining": remaining,
+            "reset_at": reset_at,
+            "time_window_seconds": time_window_seconds,
+            "fetched_at": fetched_at,
+        }
+
+    def get_latest_quota_snapshot(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, api_name, used_count, daily_limit, remaining,
+                       reset_at, time_window_seconds, fetched_at
+                FROM api_quota_snapshots
+                ORDER BY id DESC
+                LIMIT 1
+                """
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "id": int(row["id"]),
+                "api_name": str(row["api_name"]),
+                "used_count": int(row["used_count"]),
+                "daily_limit": int(row["daily_limit"]),
+                "remaining": int(row["remaining"]),
+                "reset_at": str(row["reset_at"] or ""),
+                "time_window_seconds": int(row["time_window_seconds"] or 86400),
+                "fetched_at": str(row["fetched_at"]),
+            }
+
+    def prune_old_quota_snapshots(self, days: int = 30) -> int:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM api_quota_snapshots
+                WHERE fetched_at < ?
+                  AND id NOT IN (SELECT id FROM api_quota_snapshots ORDER BY id DESC LIMIT 1)
+                """,
                 (cutoff,),
             )
             return cur.rowcount

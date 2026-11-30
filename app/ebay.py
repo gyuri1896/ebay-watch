@@ -11,6 +11,7 @@ import re
 import time
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -19,6 +20,7 @@ logger = logging.getLogger("ebay_monitor.ebay")
 
 EBAY_OAUTH_URL = "https://api.ebay.com/identity/v1/oauth2/token"
 EBAY_BROWSE_SEARCH_URL = "https://api.ebay.com/buy/browse/v1/item_summary/search"
+EBAY_RATE_LIMIT_URL = "https://api.ebay.com/developer/analytics/v1_beta/rate_limit/"
 EBAY_OAUTH_SCOPE = "https://api.ebay.com/oauth/api_scope"
 TOKEN_REFRESH_BUFFER_SECONDS = 300  # Refresh 5 minutes before expiry
 DAILY_API_LIMIT = 5000
@@ -386,6 +388,123 @@ def normalize_item(raw: dict[str, Any], match_source: str) -> dict[str, Any]:
     }
 
 
+def parse_rate_limits_response(
+    payload: Any,
+    fetched_at: str | None = None,
+) -> dict[str, Any] | None:
+    """Extract the Buy Browse API daily quota from eBay getRateLimits JSON."""
+    if not isinstance(payload, dict):
+        return None
+
+    timestamp = fetched_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    candidates: list[tuple[int, int, int, int, str, dict[str, Any]]] = []
+
+    def collect_resource(
+        res: dict[str, Any],
+        block_context: str = "",
+        block_api_name: str = "",
+    ) -> None:
+        res_name = str(res.get("name") or res.get("apiName") or "").strip()
+        ctx_lower = block_context.lower()
+        api_lower = block_api_name.lower()
+        res_lower = res_name.lower()
+
+        if res_lower == "buy.browse" or (ctx_lower == "buy" and api_lower == "browse"):
+            priority = 3
+        elif "browse" in res_lower or "item_summary" in res_lower:
+            priority = 2
+        elif ctx_lower == "buy":
+            priority = 1
+        else:
+            priority = 0
+
+        rates = res.get("rates")
+        if not isinstance(rates, list):
+            return
+
+        resolved_name = res_name or (
+            f"{block_context}.{block_api_name}"
+            if block_context and block_api_name
+            else "buy.browse"
+        )
+        for rate in rates:
+            if not isinstance(rate, dict):
+                continue
+            try:
+                limit_val = int(round(float(rate.get("limit"))))
+            except (TypeError, ValueError):
+                continue
+            if limit_val <= 0:
+                continue
+            try:
+                tw_val = int(round(float(rate.get("timeWindow") or 0)))
+            except (TypeError, ValueError):
+                tw_val = 0
+            is_daily = 1 if tw_val == 86400 else 0
+            candidates.append((priority, is_daily, tw_val, limit_val, resolved_name, rate))
+
+    rate_limits = payload.get("rateLimits")
+    if isinstance(rate_limits, list):
+        for block in rate_limits:
+            if not isinstance(block, dict):
+                continue
+            ctx = str(block.get("apiContext") or "")
+            api = str(block.get("apiName") or "")
+            resources = block.get("resources")
+            if isinstance(resources, list):
+                for res in resources:
+                    if isinstance(res, dict):
+                        collect_resource(res, ctx, api)
+
+    top_resources = payload.get("resources")
+    if isinstance(top_resources, list):
+        for res in top_resources:
+            if isinstance(res, dict):
+                collect_resource(res)
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+    _, _, tw_val, daily_limit, api_name, best_rate = candidates[0]
+
+    raw_count = best_rate.get("count")
+    raw_remaining = best_rate.get("remaining")
+
+    count_val: int | None = None
+    remaining_val: int | None = None
+    try:
+        if raw_count is not None:
+            count_val = max(0, int(round(float(raw_count))))
+    except (TypeError, ValueError):
+        count_val = None
+    try:
+        if raw_remaining is not None:
+            remaining_val = max(0, int(round(float(raw_remaining))))
+    except (TypeError, ValueError):
+        remaining_val = None
+
+    if count_val is not None:
+        used_count = count_val
+        remaining = remaining_val if remaining_val is not None else max(0, daily_limit - used_count)
+    elif remaining_val is not None:
+        remaining = remaining_val
+        used_count = max(0, daily_limit - remaining)
+    else:
+        used_count = 0
+        remaining = daily_limit
+
+    return {
+        "api_name": api_name,
+        "used_count": used_count,
+        "daily_limit": daily_limit,
+        "remaining": remaining,
+        "reset_at": str(best_rate.get("reset") or ""),
+        "time_window_seconds": tw_val if tw_val > 0 else 86400,
+        "fetched_at": timestamp,
+    }
+
+
 class EbayBrowseClient:
     """Async eBay Browse API client with OAuth 2.0 token caching & retry backoff."""
 
@@ -636,3 +755,44 @@ class EbayBrowseClient:
             "strategies_executed": executed_strategies,
             "excluded_count": total_excluded,
         }
+
+    async def _fetch_rate_limit_payload(self, filtered: bool) -> Any:
+        for attempt in (1, 2):
+            token = await self.get_access_token(force_refresh=(attempt > 1))
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+            }
+            params = {"api_name": "browse", "api_context": "buy"} if filtered else None
+            resp = await self._http.get(EBAY_RATE_LIMIT_URL, headers=headers, params=params)
+
+            if resp.status_code == 401 and attempt == 1:
+                self._access_token = None
+                continue
+            if resp.status_code == 204:
+                return None
+            if resp.status_code >= 400:
+                logger.error(
+                    "ebay_rate_limit_error status=%s filtered=%s body=%s",
+                    resp.status_code,
+                    filtered,
+                    resp.text[:300],
+                )
+                resp.raise_for_status()
+            return resp.json()
+        return None
+
+    async def get_rate_limits(self) -> dict[str, Any]:
+        """Query eBay Developer Analytics getRateLimits directly for Buy Browse quota."""
+        fetched_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        filtered_payload = await self._fetch_rate_limit_payload(filtered=True)
+        parsed = parse_rate_limits_response(filtered_payload, fetched_at=fetched_at)
+        if parsed:
+            return parsed
+
+        unfiltered_payload = await self._fetch_rate_limit_payload(filtered=False)
+        parsed = parse_rate_limits_response(unfiltered_payload, fetched_at=fetched_at)
+        if parsed:
+            return parsed
+
+        raise RuntimeError("eBay getRateLimits returned no rate limit records for Buy Browse API.")

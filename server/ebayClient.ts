@@ -7,6 +7,8 @@ import {
   formatAspectFilter,
   getMarketplace,
   MARKETPLACES,
+  parseRateLimitsResponse,
+  type ApiQuotaSnapshot,
   type MatchSource,
   type PreviewItem,
   type PreviewResponse,
@@ -14,6 +16,7 @@ import {
 
 const EBAY_OAUTH_URL = 'https://api.ebay.com/identity/v1/oauth2/token';
 const EBAY_BROWSE_SEARCH_URL = 'https://api.ebay.com/buy/browse/v1/item_summary/search';
+const EBAY_RATE_LIMIT_URL = 'https://api.ebay.com/developer/analytics/v1_beta/rate_limit/';
 const EBAY_OAUTH_SCOPE = 'https://api.ebay.com/oauth/api_scope';
 const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
 
@@ -395,5 +398,74 @@ export class LiveEbayBrowseClient {
       excluded_count: totalExcluded,
       api_calls_used: subqueries.length,
     };
+  }
+
+  private async fetchRateLimitPayload(filtered: boolean): Promise<unknown> {
+    let attempt = 0;
+    while (attempt < 2) {
+      attempt += 1;
+      const token = await this.getAccessToken(attempt > 1);
+      const url = new URL(EBAY_RATE_LIMIT_URL);
+      if (filtered) {
+        url.searchParams.set('api_name', 'browse');
+        url.searchParams.set('api_context', 'buy');
+      }
+
+      const resp = await fetch(url, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(15_000),
+      });
+
+      if (resp.status === 401 && attempt === 1) {
+        this.accessToken = null;
+        continue;
+      }
+
+      if (resp.status === 204) {
+        return null;
+      }
+
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        console.error(
+          JSON.stringify({
+            event: 'ebay_rate_limit_error',
+            status: resp.status,
+            filtered,
+            detail: errText.slice(0, 240),
+          })
+        );
+        throw new Error(`eBay Developer Analytics API returned HTTP ${resp.status}.`);
+      }
+
+      return await resp.json();
+    }
+    return null;
+  }
+
+  /**
+   * Query eBay's Developer Analytics `getRateLimits` endpoint directly for real
+   * Buy Browse API call counts, limits, and reset time. Does not count against
+   * the Buy Browse API quota.
+   */
+  async getRateLimits(): Promise<ApiQuotaSnapshot> {
+    const fetchedAt = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const filteredPayload = await this.fetchRateLimitPayload(true);
+    const parsedFiltered = parseRateLimitsResponse(filteredPayload, fetchedAt);
+    if (parsedFiltered) {
+      return parsedFiltered;
+    }
+
+    const unfilteredPayload = await this.fetchRateLimitPayload(false);
+    const parsedUnfiltered = parseRateLimitsResponse(unfilteredPayload, fetchedAt);
+    if (parsedUnfiltered) {
+      return parsedUnfiltered;
+    }
+
+    throw new Error('eBay getRateLimits returned no rate limit records for Buy Browse API.');
   }
 }

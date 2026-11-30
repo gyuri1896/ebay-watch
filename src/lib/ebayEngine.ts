@@ -83,14 +83,31 @@ export interface PreviewResponse {
   api_calls_used: number;
 }
 
+export interface ApiQuotaSnapshot {
+  id?: number;
+  api_name: string;
+  used_count: number;
+  daily_limit: number;
+  remaining: number;
+  reset_at: string;
+  time_window_seconds: number;
+  fetched_at: string;
+}
+
 export interface ServerStatus {
   poller_running: boolean;
   poll_interval_seconds: number;
+  quota_check_interval_seconds: number;
   active_watches: number;
   total_watches: number;
   last_poll_at: string | null;
   api_calls_24h: number;
   api_daily_limit: number;
+  api_remaining: number | null;
+  api_quota_reset_at: string | null;
+  api_quota_fetched_at: string | null;
+  api_quota_source: 'ebay_api' | 'local_fallback';
+  api_quota_error: string | null;
   estimated_daily_calls: number;
   last_error: string | null;
   ebay_configured: boolean;
@@ -464,6 +481,149 @@ export function safeExternalUrl(url: string): string | null {
   } catch {
     return null;
   }
+}
+
+interface RawRateEntry {
+  count?: number;
+  limit?: number;
+  remaining?: number;
+  reset?: string;
+  timeWindow?: number;
+}
+
+interface RawRateResource {
+  name?: string;
+  apiName?: string;
+  rates?: RawRateEntry[];
+}
+
+interface RawRateLimitBlock {
+  apiContext?: string;
+  apiName?: string;
+  resources?: RawRateResource[];
+}
+
+interface RawRateLimitsPayload {
+  rateLimits?: RawRateLimitBlock[];
+  resources?: RawRateResource[];
+}
+
+/**
+ * Extract the Buy Browse API daily quota from eBay's Developer Analytics
+ * `getRateLimits` response (`GET /developer/analytics/v1_beta/rate_limit`).
+ */
+export function parseRateLimitsResponse(
+  payload: unknown,
+  fetchedAt = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')
+): ApiQuotaSnapshot | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const data = payload as RawRateLimitsPayload;
+
+  type Candidate = {
+    apiName: string;
+    priority: number;
+    rate: RawRateEntry;
+  };
+  const candidates: Candidate[] = [];
+
+  const collectResource = (
+    res: RawRateResource,
+    blockContext = '',
+    blockApiName = ''
+  ) => {
+    const resName = String(res.name || res.apiName || '').trim();
+    const ctxLower = blockContext.toLowerCase();
+    const apiLower = blockApiName.toLowerCase();
+    const resLower = resName.toLowerCase();
+
+    let priority = 0;
+    if (resLower === 'buy.browse' || (ctxLower === 'buy' && apiLower === 'browse')) {
+      priority = 3;
+    } else if (resLower.includes('browse') || resLower.includes('item_summary')) {
+      priority = 2;
+    } else if (ctxLower === 'buy') {
+      priority = 1;
+    }
+
+    const rates = Array.isArray(res.rates) ? res.rates : [];
+    for (const rate of rates) {
+      const limit = Number(rate.limit);
+      if (!Number.isFinite(limit) || limit <= 0) continue;
+      candidates.push({
+        apiName: resName || (blockContext && blockApiName ? `${blockContext}.${blockApiName}` : 'buy.browse'),
+        priority,
+        rate,
+      });
+    }
+  };
+
+  if (Array.isArray(data.rateLimits)) {
+    for (const block of data.rateLimits) {
+      const ctx = String(block?.apiContext || '');
+      const api = String(block?.apiName || '');
+      const resources = Array.isArray(block?.resources) ? block.resources : [];
+      for (const res of resources) {
+        if (res && typeof res === 'object') {
+          collectResource(res, ctx, api);
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(data.resources)) {
+    for (const res of data.resources) {
+      if (res && typeof res === 'object') {
+        collectResource(res);
+      }
+    }
+  }
+
+  if (candidates.length === 0) return null;
+
+  // Prefer buy.browse first, then daily timeWindow (86400s), then largest timeWindow/limit
+  candidates.sort((a, b) => {
+    if (b.priority !== a.priority) return b.priority - a.priority;
+    const aDaily = Number(a.rate.timeWindow) === 86400 ? 1 : 0;
+    const bDaily = Number(b.rate.timeWindow) === 86400 ? 1 : 0;
+    if (bDaily !== aDaily) return bDaily - aDaily;
+    const twDiff = (Number(b.rate.timeWindow) || 0) - (Number(a.rate.timeWindow) || 0);
+    if (twDiff !== 0) return twDiff;
+    return (Number(b.rate.limit) || 0) - (Number(a.rate.limit) || 0);
+  });
+
+  const best = candidates[0];
+  const dailyLimit = Math.max(1, Math.round(Number(best.rate.limit)));
+  const rawRemaining = Number(best.rate.remaining);
+  const rawCount = Number(best.rate.count);
+
+  let usedCount: number;
+  let remaining: number;
+  if (Number.isFinite(rawCount) && rawCount >= 0) {
+    usedCount = Math.round(rawCount);
+    remaining = Number.isFinite(rawRemaining)
+      ? Math.max(0, Math.round(rawRemaining))
+      : Math.max(0, dailyLimit - usedCount);
+  } else if (Number.isFinite(rawRemaining) && rawRemaining >= 0) {
+    remaining = Math.max(0, Math.round(rawRemaining));
+    usedCount = Math.max(0, dailyLimit - remaining);
+  } else {
+    usedCount = 0;
+    remaining = dailyLimit;
+  }
+
+  const timeWindowRaw = Number(best.rate.timeWindow);
+  const timeWindowSeconds =
+    Number.isFinite(timeWindowRaw) && timeWindowRaw > 0 ? Math.round(timeWindowRaw) : 86400;
+
+  return {
+    api_name: best.apiName,
+    used_count: usedCount,
+    daily_limit: dailyLimit,
+    remaining,
+    reset_at: typeof best.rate.reset === 'string' ? best.rate.reset : '',
+    time_window_seconds: timeWindowSeconds,
+    fetched_at: fetchedAt,
+  };
 }
 
 export const EMPTY_WATCH_DRAFT: WatchDraft = {
