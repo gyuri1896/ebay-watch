@@ -10,6 +10,15 @@ function levelColor(level: LogLevel): string {
   return 'text-sky-400';
 }
 
+function sourceColor(source: string): string {
+  if (source === 'poller') return 'text-emerald-400/90';
+  if (source === 'ntfy') return 'text-amber-300/90';
+  if (source === 'quota') return 'text-sky-300/90';
+  if (source === 'preview') return 'text-violet-300/90';
+  if (source === 'watches') return 'text-cyan-300/90';
+  return 'text-slate-400';
+}
+
 function shortUtcTime(iso: string): string {
   const m = iso.match(/T(\d{2}:\d{2}:\d{2})/);
   return m ? m[1] : iso;
@@ -20,18 +29,18 @@ export function LogsPanel() {
   const [levelFilter, setLevelFilter] = useState<LevelFilter>('ALL');
   const [entries, setEntries] = useState<LogEntry[]>([]);
   const [total, setTotal] = useState(0);
-  const [maxEntries, setMaxEntries] = useState(150);
+  const [maxEntries, setMaxEntries] = useState(300);
   const [loading, setLoading] = useState(false);
 
   const fetchLogs = useCallback(async (level: LevelFilter) => {
     setLoading(true);
     try {
-      const res = await fetch(`/api/logs?limit=100&level=${encodeURIComponent(level)}`);
+      const res = await fetch(`/api/logs?limit=200&level=${encodeURIComponent(level)}`);
       if (!res.ok) return;
       const data = (await res.json()) as LogsResponse;
       setEntries(data.entries ?? []);
       setTotal(data.total ?? 0);
-      setMaxEntries(data.max_entries ?? 150);
+      setMaxEntries(data.max_entries ?? 300);
     } catch {
       // Ignore transient network errors
     } finally {
@@ -44,7 +53,7 @@ export function LogsPanel() {
     void fetchLogs(levelFilter);
     const timer = window.setInterval(() => {
       void fetchLogs(levelFilter);
-    }, 10_000);
+    }, 5_000);
     return () => window.clearInterval(timer);
   }, [expanded, levelFilter, fetchLogs]);
 
@@ -147,7 +156,7 @@ export function LogsPanel() {
 
           <div
             data-testid="logs-viewer"
-            className="max-h-72 overflow-y-auto rounded-lg bg-[#0B0F17] border border-slate-800 divide-y divide-slate-800/70 font-mono text-[11px]"
+            className="max-h-96 overflow-y-auto rounded-lg bg-[#0B0F17] border border-slate-800 divide-y divide-slate-800/70 font-mono text-[11px]"
           >
             {entries.length === 0 ? (
               <p className="text-xs font-sans text-slate-500 py-6 text-center">
@@ -157,7 +166,7 @@ export function LogsPanel() {
               entries.map((entry) => (
                 <div
                   key={entry.id}
-                  className="px-3 py-2 flex items-start gap-2.5 leading-relaxed hover:bg-slate-900/50"
+                  className="px-3 py-2 flex items-start gap-2 leading-relaxed hover:bg-slate-900/50"
                 >
                   <span className="text-slate-500 tabular-nums shrink-0" title={entry.timestamp}>
                     {shortUtcTime(entry.timestamp)}
@@ -165,7 +174,7 @@ export function LogsPanel() {
                   <span className={`font-semibold shrink-0 w-10 ${levelColor(entry.level)}`}>
                     {entry.level === 'WARNING' ? 'WARN' : entry.level}
                   </span>
-                  <span className="text-slate-400 shrink-0">[{entry.source}]</span>
+                  <span className={`shrink-0 ${sourceColor(entry.source)}`}>[{entry.source}]</span>
                   <span className="text-slate-200 break-words min-w-0">{entry.message}</span>
                 </div>
               ))

@@ -39,8 +39,14 @@ logging.basicConfig(
     format="%(asctime)s level=%(levelname)s logger=%(name)s msg=%(message)s",
 )
 logger = logging.getLogger("ebay_monitor.main")
+poller_logger = logging.getLogger("ebay_monitor.poller")
+ntfy_logger = logging.getLogger("ebay_monitor.ntfy")
+quota_logger = logging.getLogger("ebay_monitor.quota")
+preview_logger = logging.getLogger("ebay_monitor.preview")
+watches_logger = logging.getLogger("ebay_monitor.watches")
+db_logger = logging.getLogger("ebay_monitor.db")
 
-MAX_LOG_ENTRIES = 150
+MAX_LOG_ENTRIES = 300
 
 
 class _RingBufferLogHandler(logging.Handler):
@@ -305,6 +311,8 @@ class PollerState:
         self.last_prune_at: float = 0.0
         self.last_quota_attempt_epoch: float = 0.0
         self.last_quota_error: str | None = None
+        self.cycle_count: int = 0
+        self.last_idle_logged_cycle: int = 0
         self.quota_lock: asyncio.Lock = asyncio.Lock()
         self.task: asyncio.Task[None] | None = None
 
@@ -315,6 +323,13 @@ ntfy_http = httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=5.0))
 poller_state = PollerState()
 
 
+def _truncate_text(text: str, max_len: int = 56) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if len(cleaned) <= max_len:
+        return cleaned
+    return f"{cleaned[: max_len - 1]}…"
+
+
 async def refresh_quota_from_ebay() -> dict[str, Any]:
     """Fetch real API usage via eBay getRateLimits and persist to SQLite."""
     async with poller_state.quota_lock:
@@ -323,18 +338,19 @@ async def refresh_quota_from_ebay() -> dict[str, Any]:
             snapshot = await ebay_client.get_rate_limits()
             saved = await asyncio.to_thread(db.record_quota_snapshot, snapshot)
             poller_state.last_quota_error = None
-            logger.info(
-                "ebay_quota_synced api=%s used=%s limit=%s remaining=%s reset=%s",
+            reset_part = f", resets {saved['reset_at']}" if saved.get("reset_at") else ""
+            quota_logger.info(
+                "Synced %s quota: %s / %s used (%s remaining%s)",
                 saved["api_name"],
-                saved["used_count"],
-                saved["daily_limit"],
-                saved["remaining"],
-                saved["reset_at"],
+                f"{int(saved['used_count']):,}",
+                f"{int(saved['daily_limit']):,}",
+                f"{int(saved['remaining']):,}",
+                reset_part,
             )
             return saved
         except Exception as exc:
             poller_state.last_quota_error = str(exc)
-            logger.warning("ebay_quota_sync_failed error=%s", exc)
+            quota_logger.warning("Quota sync failed: %s", exc)
             raise
 
 
@@ -415,33 +431,82 @@ async def send_ntfy_alert(
         resp.raise_for_status()
 
 
-async def _poll_single_watch(watch: dict[str, Any]) -> None:
+async def _poll_single_watch(watch: dict[str, Any], cycle_number: int) -> dict[str, int]:
     watch_id = int(watch["id"])
+    loop = asyncio.get_running_loop()
+    started = loop.time()
     # Seed a deeper window (50) on first poll (still 1 API call) so sold items
     # don't shift older listings into the top 20 and trigger false alerts.
     poll_limit = 50 if not watch["seeded"] else 20
     result = await ebay_client.search_watch(watch, limit=poll_limit)
+    elapsed_ms = int(round((loop.time() - started) * 1000))
     items = result["items"]
+    excluded_count = int(result.get("excluded_count") or 0)
+    strategies = result.get("strategies_executed") or ["Normal"]
+    strat_label = "+".join(strategies)
     item_ids = [item["itemId"] for item in items if item.get("itemId")]
+    mp = get_marketplace(watch["marketplace_id"])
+
+    top_snippet = ""
+    if items:
+        top_item = items[0]
+        top_sym = CURRENCY_SYMBOLS.get(top_item.get("currency") or "", mp.symbol)
+        top_price = f" ({top_sym}{top_item['price']})" if top_item.get("price") else ""
+        top_snippet = f' — latest: "{_truncate_text(top_item.get("title") or "")}"{top_price}'
 
     # First-run safety: seed existing listings without sending alerts.
     if not watch["seeded"]:
         await asyncio.to_thread(db.record_seen_items, watch_id, item_ids)
         await asyncio.to_thread(db.mark_watch_seeded, watch_id)
-        logger.info(
-            "watch_seeded watch_id=%s name=%r seeded_items=%s",
+        poller_logger.info(
+            'Cycle #%s [SEED] #%s "%s" (%s): %s matched (%s excluded) via %s in %sms — seeded %s items (silent)%s',
+            cycle_number,
             watch_id,
             watch["name"],
+            watch["marketplace_id"],
             len(item_ids),
+            excluded_count,
+            strat_label,
+            elapsed_ms,
+            len(item_ids),
+            top_snippet,
         )
-        return
+        return {
+            "matched": len(item_ids),
+            "excluded": excluded_count,
+            "new": 0,
+            "alerts_sent": 0,
+        }
 
     seen_ids = await asyncio.to_thread(db.get_seen_item_ids, watch_id)
     new_items = [item for item in items if item["itemId"] not in seen_ids]
-    if not new_items:
-        return
+    seen_count = max(0, len(items) - len(new_items))
+    new_label = f"{len(new_items)} NEW" if new_items else "0 new"
 
-    mp = get_marketplace(watch["marketplace_id"])
+    poller_logger.info(
+        'Cycle #%s #%s "%s" (%s): %s matched (%s excluded, %s seen, %s) via %s in %sms%s',
+        cycle_number,
+        watch_id,
+        watch["name"],
+        watch["marketplace_id"],
+        len(items),
+        excluded_count,
+        seen_count,
+        new_label,
+        strat_label,
+        elapsed_ms,
+        top_snippet,
+    )
+
+    if not new_items:
+        return {
+            "matched": len(items),
+            "excluded": excluded_count,
+            "new": 0,
+            "alerts_sent": 0,
+        }
+
+    alerts_sent = 0
     for item in new_items:
         currency_symbol = CURRENCY_SYMBOLS.get(item["currency"], mp.symbol)
         price_display = f"{currency_symbol}{item['price']}" if item.get("price") else "Price N/A"
@@ -453,6 +518,7 @@ async def _poll_single_watch(watch: dict[str, Any]) -> None:
             options_str = f"{options_str} ({bid_label})"
         condition_str = f" | {item['condition']}" if item["condition"] else ""
         body = f"{item['title']}\n{options_str}{condition_str} ({watch['marketplace_id']})"
+        short_title = _truncate_text(item["title"], 68)
 
         try:
             await send_ntfy_alert(
@@ -464,32 +530,51 @@ async def _poll_single_watch(watch: dict[str, Any]) -> None:
                 priority=4,
             )
             await asyncio.to_thread(db.record_seen_items, watch_id, [item["itemId"]])
-            logger.info(
-                "alert_sent watch_id=%s item_id=%s source=%s topic=%s price=%s",
-                watch_id,
-                item["itemId"],
-                item["match_source"],
+            alerts_sent += 1
+            ntfy_logger.info(
+                'Alert sent -> ntfy/%s | [%s] "%s" (%s, %s%s, id=%s)',
                 watch["ntfy_topic"],
+                item["match_source"],
+                short_title,
                 price_display,
+                options_str,
+                condition_str,
+                item["itemId"],
             )
         except Exception as exc:
             poller_state.last_error = f"ntfy delivery failed for '{watch['name']}': {exc}"
-            logger.error(
-                "alert_delivery_error watch_id=%s item_id=%s error=%s",
-                watch_id,
-                item["itemId"],
+            ntfy_logger.error(
+                'Delivery failed -> ntfy/%s for "%s" ("%s", %s): %s',
+                watch["ntfy_topic"],
+                watch["name"],
+                short_title,
+                price_display,
                 exc,
             )
+
+    return {
+        "matched": len(items),
+        "excluded": excluded_count,
+        "new": len(new_items),
+        "alerts_sent": alerts_sent,
+    }
 
 
 async def poll_loop() -> None:
     """Background asyncio poller querying eBay Browse API for all enabled watches."""
     poller_state.running = True
-    logger.info("poller_started interval_seconds=%s", POLL_INTERVAL_SECONDS)
+    logger.info(
+        "Poller started (poll=%ss, quota_check=%ss)",
+        POLL_INTERVAL_SECONDS,
+        QUOTA_CHECK_INTERVAL_SECONDS,
+    )
 
     try:
         while True:
-            cycle_start = asyncio.get_running_loop().time()
+            loop = asyncio.get_running_loop()
+            cycle_start = loop.time()
+            poller_state.cycle_count += 1
+            cycle_number = poller_state.cycle_count
 
             # Prune seen_items & api_quota_snapshots older than 30 days once per hour
             if cycle_start - poller_state.last_prune_at >= 3600 or poller_state.last_prune_at == 0:
@@ -498,45 +583,93 @@ async def poll_loop() -> None:
                     pruned_quota = await asyncio.to_thread(db.prune_old_quota_snapshots, 30)
                     poller_state.last_prune_at = cycle_start
                     if pruned or pruned_quota:
-                        logger.info(
-                            "pruned_history seen_items=%s quota_snapshots=%s",
+                        db_logger.info(
+                            "Pruned 30d+ history: %s seen_items, %s quota snapshots",
                             pruned,
                             pruned_quota,
                         )
                 except Exception as exc:
-                    logger.warning("prune_failed error=%s", exc)
+                    db_logger.warning("Prune failed: %s", exc)
 
             await maybe_sync_quota()
 
             try:
                 enabled_watches = await asyncio.to_thread(db.list_watches, True)
-                cycle_had_error = False
-                for watch in enabled_watches:
-                    try:
-                        prev_err = poller_state.last_error
-                        await _poll_single_watch(watch)
-                        if poller_state.last_error != prev_err:
-                            cycle_had_error = True
-                    except Exception as exc:
-                        cycle_had_error = True
-                        poller_state.last_error = f"Watch #{watch['id']} ({watch['name']}): {exc}"
-                        logger.error(
-                            "watch_poll_error watch_id=%s error=%s",
-                            watch["id"],
-                            exc,
-                        )
-                poller_state.last_poll_at = _utc_now_iso()
-                if not cycle_had_error:
+                if not enabled_watches:
+                    poller_state.last_poll_at = _utc_now_iso()
                     poller_state.last_error = None
+                    if (
+                        poller_state.last_idle_logged_cycle == 0
+                        or cycle_number - poller_state.last_idle_logged_cycle >= 15
+                    ):
+                        poller_state.last_idle_logged_cycle = cycle_number
+                        poller_logger.info(
+                            "Cycle #%s idle: 0 active watches enabled (next poll in %ss)",
+                            cycle_number,
+                            POLL_INTERVAL_SECONDS,
+                        )
+                else:
+                    poller_state.last_idle_logged_cycle = 0
+                    cycle_had_error = False
+                    total_matched = 0
+                    total_excluded = 0
+                    total_new = 0
+                    alerts_sent = 0
+                    errors_count = 0
+
+                    for watch in enabled_watches:
+                        try:
+                            prev_err = poller_state.last_error
+                            metrics = await _poll_single_watch(watch, cycle_number)
+                            total_matched += metrics["matched"]
+                            total_excluded += metrics["excluded"]
+                            total_new += metrics["new"]
+                            alerts_sent += metrics["alerts_sent"]
+                            if poller_state.last_error != prev_err:
+                                cycle_had_error = True
+                                errors_count += 1
+                        except Exception as exc:
+                            cycle_had_error = True
+                            errors_count += 1
+                            poller_state.last_error = f"Watch #{watch['id']} ({watch['name']}): {exc}"
+                            poller_logger.error(
+                                'Cycle #%s watch #%s "%s" failed: %s',
+                                cycle_number,
+                                watch["id"],
+                                watch["name"],
+                                exc,
+                            )
+
+                    poller_state.last_poll_at = _utc_now_iso()
+                    if not cycle_had_error:
+                        poller_state.last_error = None
+                    cycle_ms = int(round((loop.time() - cycle_start) * 1000))
+                    err_part = f", {errors_count} error(s)" if errors_count else ""
+                    watch_word = "watch" if len(enabled_watches) == 1 else "watches"
+                    alert_word = "alert" if alerts_sent == 1 else "alerts"
+                    poller_logger.info(
+                        "Cycle #%s done: %s %s, %s matched (%s excluded), %s new, %s %s sent%s in %sms (next in %ss)",
+                        cycle_number,
+                        len(enabled_watches),
+                        watch_word,
+                        total_matched,
+                        total_excluded,
+                        total_new,
+                        alerts_sent,
+                        alert_word,
+                        err_part,
+                        cycle_ms,
+                        POLL_INTERVAL_SECONDS,
+                    )
             except Exception as exc:
                 poller_state.last_error = str(exc)
-                logger.error("poll_cycle_error error=%s", exc)
+                poller_logger.error("Cycle #%s error: %s", cycle_number, exc)
 
-            elapsed = asyncio.get_running_loop().time() - cycle_start
+            elapsed = loop.time() - cycle_start
             sleep_for = max(1.0, POLL_INTERVAL_SECONDS - elapsed)
             await asyncio.sleep(sleep_for)
     except asyncio.CancelledError:
-        logger.info("poller_stopped")
+        poller_logger.info("Poller stopped")
         raise
     finally:
         poller_state.running = False
@@ -588,7 +721,21 @@ async def api_list_watches() -> list[dict[str, Any]]:
 @app.post("/api/watches", status_code=status.HTTP_201_CREATED)
 async def api_create_watch(payload: WatchCreate) -> dict[str, Any]:
     created = await asyncio.to_thread(db.create_watch, payload.model_dump())
-    logger.info("watch_created id=%s name=%r marketplace=%s", created["id"], created["name"], created["marketplace_id"])
+    mp = get_marketplace(created["marketplace_id"])
+    price_hint = ""
+    if created.get("min_price") is not None or created.get("max_price") is not None:
+        lo = f"{mp.symbol}{created['min_price']}" if created.get("min_price") is not None else "any"
+        hi = f"{mp.symbol}{created['max_price']}" if created.get("max_price") is not None else "any"
+        price_hint = f", price={lo}..{hi}"
+    watches_logger.info(
+        'Created watch #%s "%s" (%s, q="%s", topic=ntfy/%s%s)',
+        created["id"],
+        created["name"],
+        created["marketplace_id"],
+        created.get("query") or created.get("aspect_filter") or "",
+        created["ntfy_topic"],
+        price_hint,
+    )
     return created
 
 
@@ -607,32 +754,81 @@ async def api_update_watch(watch_id: int, payload: WatchUpdate) -> dict[str, Any
     updated = await asyncio.to_thread(db.update_watch, watch_id, update_data)
     if not updated:
         raise HTTPException(status_code=404, detail="Watch not found.")
-    logger.info("watch_updated id=%s enabled=%s", watch_id, updated["enabled"])
+    if set(update_data.keys()) == {"enabled"}:
+        action = "Resumed" if updated["enabled"] else "Paused"
+        watches_logger.info('%s watch #%s "%s"', action, watch_id, updated["name"])
+    else:
+        watches_logger.info(
+            'Updated watch #%s "%s" (%s, q="%s", topic=ntfy/%s)',
+            watch_id,
+            updated["name"],
+            updated["marketplace_id"],
+            updated.get("query") or updated.get("aspect_filter") or "",
+            updated["ntfy_topic"],
+        )
     return updated
 
 
 @app.delete("/api/watches/{watch_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def api_delete_watch(watch_id: int) -> None:
+    existing = await asyncio.to_thread(db.get_watch, watch_id)
     deleted = await asyncio.to_thread(db.delete_watch, watch_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Watch not found.")
-    logger.info("watch_deleted id=%s", watch_id)
+    name_part = f' "{existing["name"]}"' if existing else ""
+    watches_logger.info("Deleted watch #%s%s", watch_id, name_part)
 
 
 @app.post("/api/preview")
 async def api_preview_search(payload: PreviewRequest) -> dict[str, Any]:
     """Run live Browse API search preview without touching SQLite or ntfy."""
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    query_label = payload.query or payload.aspect_filter or ""
     try:
         result = await ebay_client.search_watch(payload.model_dump(), limit=10)
+        elapsed_ms = int(round((loop.time() - started) * 1000))
+        strat = "+".join(result.get("strategies_executed") or ["Normal"])
+        preview_logger.info(
+            'Preview "%s" (%s): %s shown (%s excluded) via %s in %sms',
+            query_label,
+            payload.marketplace_id,
+            len(result.get("items") or []),
+            int(result.get("excluded_count") or 0),
+            strat,
+            elapsed_ms,
+        )
         return result
     except RuntimeError as exc:
+        elapsed_ms = int(round((loop.time() - started) * 1000))
+        preview_logger.error(
+            'Preview "%s" (%s) failed in %sms: %s',
+            query_label,
+            payload.marketplace_id,
+            elapsed_ms,
+            exc,
+        )
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except httpx.HTTPStatusError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"eBay API returned HTTP {exc.response.status_code}",
-        ) from exc
+        elapsed_ms = int(round((loop.time() - started) * 1000))
+        detail = f"eBay API returned HTTP {exc.response.status_code}"
+        preview_logger.error(
+            'Preview "%s" (%s) failed in %sms: %s',
+            query_label,
+            payload.marketplace_id,
+            elapsed_ms,
+            detail,
+        )
+        raise HTTPException(status_code=502, detail=detail) from exc
     except Exception as exc:
+        elapsed_ms = int(round((loop.time() - started) * 1000))
+        preview_logger.error(
+            'Preview "%s" (%s) failed in %sms: %s',
+            query_label,
+            payload.marketplace_id,
+            elapsed_ms,
+            exc,
+        )
         raise HTTPException(status_code=502, detail=f"Preview failed: {exc}") from exc
 
 
@@ -647,8 +843,15 @@ async def api_test_notify(payload: TestNotifyRequest) -> dict[str, str]:
             click_url="https://www.ebay.co.uk",
             priority=4,
         )
+        ntfy_logger.info('Test push sent -> ntfy/%s for "%s"', payload.ntfy_topic, label)
         return {"status": "sent", "topic": payload.ntfy_topic}
     except Exception as exc:
+        ntfy_logger.error(
+            'Test push failed -> ntfy/%s for "%s": %s',
+            payload.ntfy_topic,
+            label,
+            exc,
+        )
         raise HTTPException(status_code=502, detail=f"Failed to send ntfy push: {exc}") from exc
 
 

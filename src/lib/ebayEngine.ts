@@ -675,6 +675,71 @@ export function parseRateLimitsResponse(
   };
 }
 
+export interface WatchPollLogInput {
+  cycleNumber: number;
+  watchId: number;
+  watchName: string;
+  marketplaceId: string;
+  isSeed: boolean;
+  matchedCount: number;
+  excludedCount: number;
+  seenCount: number;
+  newCount: number;
+  strategies: string[];
+  durationMs: number;
+  topItemTitle?: string;
+  topItemPrice?: string;
+}
+
+function truncateText(text: string, maxLen = 56): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1)}…`;
+}
+
+/**
+ * Build a concise yet verbose human-readable log line for a single watch poll.
+ */
+export function formatWatchPollLog(input: WatchPollLogInput): string {
+  const strat = input.strategies.length > 0 ? input.strategies.join('+') : 'Normal';
+  const ms = Math.max(0, Math.round(input.durationMs));
+  const topSnippet =
+    input.topItemTitle && input.matchedCount > 0
+      ? ` — latest: "${truncateText(input.topItemTitle)}"${input.topItemPrice ? ` (${input.topItemPrice})` : ''}`
+      : '';
+
+  if (input.isSeed) {
+    return `Cycle #${input.cycleNumber} [SEED] #${input.watchId} "${input.watchName}" (${input.marketplaceId}): ${input.matchedCount} matched (${input.excludedCount} excluded) via ${strat} in ${ms}ms — seeded ${input.matchedCount} items (silent)${topSnippet}`;
+  }
+
+  const newLabel = input.newCount > 0 ? `${input.newCount} NEW` : '0 new';
+  return `Cycle #${input.cycleNumber} #${input.watchId} "${input.watchName}" (${input.marketplaceId}): ${input.matchedCount} matched (${input.excludedCount} excluded, ${input.seenCount} seen, ${newLabel}) via ${strat} in ${ms}ms${topSnippet}`;
+}
+
+export interface PollCycleSummaryInput {
+  cycleNumber: number;
+  watchesPolled: number;
+  totalMatched: number;
+  totalExcluded: number;
+  totalNew: number;
+  alertsSent: number;
+  errorsCount: number;
+  durationMs: number;
+  pollIntervalSeconds: number;
+}
+
+/**
+ * Build a concise cycle-level summary log line after polling all enabled watches.
+ */
+export function formatPollCycleLog(input: PollCycleSummaryInput): string {
+  const ms = Math.max(0, Math.round(input.durationMs));
+  if (input.watchesPolled === 0) {
+    return `Cycle #${input.cycleNumber} idle: 0 active watches enabled (next poll in ${input.pollIntervalSeconds}s)`;
+  }
+  const errPart = input.errorsCount > 0 ? `, ${input.errorsCount} error(s)` : '';
+  return `Cycle #${input.cycleNumber} done: ${input.watchesPolled} watch${input.watchesPolled === 1 ? '' : 'es'}, ${input.totalMatched} matched (${input.totalExcluded} excluded), ${input.totalNew} new, ${input.alertsSent} alert${input.alertsSent === 1 ? '' : 's'} sent${errPart} in ${ms}ms (next in ${input.pollIntervalSeconds}s)`;
+}
+
 export const EMPTY_WATCH_DRAFT: WatchDraft = {
   name: '',
   query: '',

@@ -420,7 +420,7 @@
         <div class="flex items-center justify-between gap-3">
           <button id="logsToggleBtn" type="button" aria-expanded="false" class="text-left min-w-0">
             <h2 class="text-sm font-semibold text-white">Activity Logs</h2>
-            <p class="text-xs text-slate-400 truncate">In-memory ring buffer (last 150 events, zero disk write)</p>
+            <p class="text-xs text-slate-400 truncate">In-memory ring buffer (last 300 events, zero disk write)</p>
           </button>
           <button id="logsToggleActionBtn" type="button" class="px-2.5 py-1 text-xs font-medium text-slate-300 border border-slate-700 rounded-md hover:bg-slate-800 transition-colors shrink-0">
             Show
@@ -441,7 +441,7 @@
               <button id="logsClearBtn" type="button" class="px-2 py-1 text-[11px] font-medium text-slate-400 border border-slate-700 rounded hover:text-rose-300 hover:border-rose-900/70">Clear</button>
             </div>
           </div>
-          <div id="logsList" class="max-h-72 overflow-y-auto rounded-lg bg-[#0B0F17] border border-slate-800 divide-y divide-slate-800/70 font-mono text-[11px]">
+          <div id="logsList" class="max-h-96 overflow-y-auto rounded-lg bg-[#0B0F17] border border-slate-800 divide-y divide-slate-800/70 font-mono text-[11px]">
             <p class="text-xs font-sans text-slate-500 py-6 text-center">Loading logs...</p>
           </div>
         </div>
@@ -812,9 +812,18 @@
     let logsLevel = 'ALL';
     let logsTimer = null;
 
+    function logSourceClass(source) {
+      if (source === 'poller') return 'text-emerald-400/90';
+      if (source === 'ntfy') return 'text-amber-300/90';
+      if (source === 'quota') return 'text-sky-300/90';
+      if (source === 'preview') return 'text-violet-300/90';
+      if (source === 'watches') return 'text-cyan-300/90';
+      return 'text-slate-400';
+    }
+
     async function fetchLogs() {
       try {
-        const res = await fetch(`/api/logs?limit=100&level=${encodeURIComponent(logsLevel)}`);
+        const res = await fetch(`/api/logs?limit=200&level=${encodeURIComponent(logsLevel)}`);
         if (!res.ok) return;
         const data = await res.json();
         const entries = data.entries || [];
@@ -828,7 +837,8 @@
           const ts = tsMatch ? tsMatch[1] : String(e.timestamp || '');
           const lvl = e.level === 'WARNING' ? 'WARN' : String(e.level || 'INFO');
           const cls = e.level === 'ERROR' ? 'text-rose-400' : e.level === 'WARNING' ? 'text-amber-300' : 'text-sky-400';
-          return `<div class="px-3 py-2 flex items-start gap-2.5 leading-relaxed"><span class="text-slate-500 tabular-nums shrink-0" title="${escapeHtml(e.timestamp || '')}">${escapeHtml(ts)}</span><span class="font-semibold shrink-0 w-10 ${cls}">${escapeHtml(lvl)}</span><span class="text-slate-400 shrink-0">[${escapeHtml(e.source || 'app')}]</span><span class="text-slate-200 break-words min-w-0">${escapeHtml(e.message || '')}</span></div>`;
+          const srcCls = logSourceClass(e.source || 'app');
+          return `<div class="px-3 py-2 flex items-start gap-2 leading-relaxed"><span class="text-slate-500 tabular-nums shrink-0" title="${escapeHtml(e.timestamp || '')}">${escapeHtml(ts)}</span><span class="font-semibold shrink-0 w-10 ${cls}">${escapeHtml(lvl)}</span><span class="${srcCls} shrink-0">[${escapeHtml(e.source || 'app')}]</span><span class="text-slate-200 break-words min-w-0">${escapeHtml(e.message || '')}</span></div>`;
         }).join('');
       } catch (err) {
         // Ignore transient network errors
@@ -842,7 +852,7 @@
       $('logsToggleActionBtn').textContent = logsOpen ? 'Hide' : 'Show';
       if (logsOpen) {
         fetchLogs();
-        if (!logsTimer) logsTimer = setInterval(fetchLogs, 10000);
+        if (!logsTimer) logsTimer = setInterval(fetchLogs, 5000);
       } else if (logsTimer) {
         clearInterval(logsTimer);
         logsTimer = null;

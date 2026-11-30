@@ -10,6 +10,8 @@ import {
   filterItemsByTitleRelevance,
   formatAspectFilter,
   formatListingDate,
+  formatPollCycleLog,
+  formatWatchPollLog,
   generateTypoVariants,
   parseRateLimitsResponse,
   safeExternalUrl,
@@ -385,6 +387,72 @@ test('formatListingDate formats valid ISO listing timestamps concisely in UTC', 
   assert.equal(formatListingDate('2026-11-30T17:42:18.000Z'), '30 Nov 2026, 17:42 UTC');
   assert.equal(formatListingDate(''), '');
   assert.equal(formatListingDate('not-a-date'), '');
+});
+
+test('formatWatchPollLog and formatPollCycleLog include poll counts, strategies, latency, and latest item', () => {
+  const seedLine = formatWatchPollLog({
+    cycleNumber: 1,
+    watchId: 4,
+    watchName: 'RTX 3090 Deal',
+    marketplaceId: 'EBAY_GB',
+    isSeed: true,
+    matchedCount: 24,
+    excludedCount: 3,
+    seenCount: 0,
+    newCount: 0,
+    strategies: ['Normal', 'Typo/Alias'],
+    durationMs: 412,
+    topItemTitle: 'NVIDIA GeForce RTX 3090 Founders Edition 24GB',
+    topItemPrice: '£549.99',
+  });
+  assert.ok(seedLine.includes('Cycle #1 [SEED] #4 "RTX 3090 Deal" (EBAY_GB)'));
+  assert.ok(seedLine.includes('24 matched (3 excluded) via Normal+Typo/Alias in 412ms'));
+  assert.ok(seedLine.includes('seeded 24 items (silent)'));
+  assert.ok(seedLine.includes('£549.99'));
+
+  const pollLine = formatWatchPollLog({
+    cycleNumber: 2,
+    watchId: 4,
+    watchName: 'RTX 3090 Deal',
+    marketplaceId: 'EBAY_GB',
+    isSeed: false,
+    matchedCount: 19,
+    excludedCount: 2,
+    seenCount: 17,
+    newCount: 2,
+    strategies: ['Normal'],
+    durationMs: 285,
+    topItemTitle: 'EVGA RTX 3090 FTW3',
+    topItemPrice: '£525',
+  });
+  assert.ok(pollLine.includes('19 matched (2 excluded, 17 seen, 2 NEW)'));
+  assert.ok(pollLine.includes('285ms'));
+
+  const cycleLine = formatPollCycleLog({
+    cycleNumber: 2,
+    watchesPolled: 2,
+    totalMatched: 37,
+    totalExcluded: 4,
+    totalNew: 2,
+    alertsSent: 2,
+    errorsCount: 0,
+    durationMs: 640,
+    pollIntervalSeconds: 20,
+  });
+  assert.ok(cycleLine.includes('Cycle #2 done: 2 watches, 37 matched (4 excluded), 2 new, 2 alerts sent in 640ms (next in 20s)'));
+
+  const idleLine = formatPollCycleLog({
+    cycleNumber: 1,
+    watchesPolled: 0,
+    totalMatched: 0,
+    totalExcluded: 0,
+    totalNew: 0,
+    alertsSent: 0,
+    errorsCount: 0,
+    durationMs: 5,
+    pollIntervalSeconds: 20,
+  });
+  assert.ok(idleLine.includes('Cycle #1 idle: 0 active watches enabled (next poll in 20s)'));
 });
 
 

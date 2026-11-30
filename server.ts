@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import {
   DAILY_API_LIMIT,
   estimateDailyApiCalls,
+  formatPollCycleLog,
+  formatWatchPollLog,
   getMarketplace,
   MARKETPLACES,
   type LogEntry,
@@ -41,9 +43,11 @@ const pollerState = {
   lastPruneMs: 0,
   lastQuotaAttemptMs: 0,
   lastQuotaError: null as string | null,
+  cycleCount: 0,
+  lastIdleLoggedCycle: 0,
 };
 
-const MAX_LOG_ENTRIES = 150;
+const MAX_LOG_ENTRIES = 300;
 const logEntries: LogEntry[] = [];
 let nextLogId = 1;
 
@@ -233,32 +237,102 @@ function parseWatchPayload(body: Record<string, unknown>, requireSaveFields: boo
   };
 }
 
-async function pollSingleWatch(watch: WatchConfig): Promise<void> {
+interface SingleWatchPollMetrics {
+  matched: number;
+  excluded: number;
+  newCount: number;
+  alertsSent: number;
+}
+
+async function pollSingleWatch(
+  watch: WatchConfig,
+  cycleNumber: number
+): Promise<SingleWatchPollMetrics> {
+  const startedAt = Date.now();
   const pollLimit = !watch.seeded ? 50 : 20;
   const result = await ebayClient.searchWatch(watch, pollLimit);
+  const durationMs = Date.now() - startedAt;
   const items = result.items;
   const itemIds = items.map((i) => i.itemId).filter(Boolean);
+  const mp = getMarketplace(watch.marketplace_id);
+  const topItem = items[0];
+  const topItemPrice =
+    topItem && topItem.price !== null ? `${topItem.symbol || mp.symbol}${topItem.price}` : undefined;
 
   if (!watch.seeded) {
     db.recordSeenItems(watch.id, itemIds);
     db.markWatchSeeded(watch.id);
-    recordLog('INFO', 'poller', `Seeded "${watch.name}" with ${itemIds.length} existing items`);
+    recordLog(
+      'INFO',
+      'poller',
+      formatWatchPollLog({
+        cycleNumber,
+        watchId: watch.id,
+        watchName: watch.name,
+        marketplaceId: watch.marketplace_id,
+        isSeed: true,
+        matchedCount: itemIds.length,
+        excludedCount: result.excluded_count,
+        seenCount: 0,
+        newCount: 0,
+        strategies: result.strategies_executed,
+        durationMs,
+        topItemTitle: topItem?.title,
+        topItemPrice,
+      })
+    );
     console.info(
       JSON.stringify({
         event: 'watch_seeded',
         watch_id: watch.id,
         name: watch.name,
         seeded_items: itemIds.length,
+        excluded: result.excluded_count,
+        duration_ms: durationMs,
       })
     );
-    return;
+    return {
+      matched: itemIds.length,
+      excluded: result.excluded_count,
+      newCount: 0,
+      alertsSent: 0,
+    };
   }
 
   const seen = db.getSeenItemIds(watch.id);
   const newItems = items.filter((item) => item.itemId && !seen.has(item.itemId));
-  if (newItems.length === 0) return;
+  const seenCount = Math.max(0, items.length - newItems.length);
 
-  const mp = getMarketplace(watch.marketplace_id);
+  recordLog(
+    'INFO',
+    'poller',
+    formatWatchPollLog({
+      cycleNumber,
+      watchId: watch.id,
+      watchName: watch.name,
+      marketplaceId: watch.marketplace_id,
+      isSeed: false,
+      matchedCount: items.length,
+      excludedCount: result.excluded_count,
+      seenCount,
+      newCount: newItems.length,
+      strategies: result.strategies_executed,
+      durationMs,
+      topItemTitle: topItem?.title,
+      topItemPrice,
+    })
+  );
+
+  if (newItems.length === 0) {
+    return {
+      matched: items.length,
+      excluded: result.excluded_count,
+      newCount: 0,
+      alertsSent: 0,
+    };
+  }
+
+  let alertsSent = 0;
   for (const item of newItems) {
     const priceLabel =
       item.price !== null ? `${item.symbol || mp.symbol}${item.price}` : 'Price N/A';
@@ -269,6 +343,7 @@ async function pollSingleWatch(watch: WatchConfig): Promise<void> {
     }
     const cond = item.condition ? ` | ${item.condition}` : '';
     const body = `${item.title}\n${opts}${cond} (${watch.marketplace_id})`;
+    const shortTitle = item.title.length > 68 ? `${item.title.slice(0, 67)}…` : item.title;
 
     try {
       await sendNtfyAlert({
@@ -280,15 +355,20 @@ async function pollSingleWatch(watch: WatchConfig): Promise<void> {
         priority: 4,
       });
       db.recordSeenItems(watch.id, [item.itemId]);
+      alertsSent += 1;
       recordLog(
         'INFO',
         'ntfy',
-        `Alert sent to ntfy/${watch.ntfy_topic} for "${watch.name}" (${priceLabel})`
+        `Alert sent -> ntfy/${watch.ntfy_topic} | [${item.match_source}] "${shortTitle}" (${priceLabel}, ${opts}${cond}, id=${item.itemId})`
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       pollerState.lastError = `ntfy delivery failed for '${watch.name}': ${msg}`;
-      recordLog('ERROR', 'ntfy', `Delivery failed for "${watch.name}": ${msg}`);
+      recordLog(
+        'ERROR',
+        'ntfy',
+        `Delivery failed -> ntfy/${watch.ntfy_topic} for "${watch.name}" ("${shortTitle}", ${priceLabel}): ${msg}`
+      );
       console.error(
         JSON.stringify({
           event: 'ntfy_delivery_error',
@@ -299,6 +379,13 @@ async function pollSingleWatch(watch: WatchConfig): Promise<void> {
       );
     }
   }
+
+  return {
+    matched: items.length,
+    excluded: result.excluded_count,
+    newCount: newItems.length,
+    alertsSent,
+  };
 }
 
 let activeQuotaRefresh: Promise<ReturnType<typeof db.recordQuotaSnapshot>> | null = null;
@@ -311,10 +398,11 @@ async function refreshQuotaFromEbay(): Promise<ReturnType<typeof db.recordQuotaS
       const snapshot = await ebayClient.getRateLimits();
       const saved = db.recordQuotaSnapshot(snapshot);
       pollerState.lastQuotaError = null;
+      const resetPart = saved.reset_at ? `, resets ${saved.reset_at}` : '';
       recordLog(
         'INFO',
         'quota',
-        `Synced ${saved.api_name} quota: ${saved.used_count.toLocaleString()} / ${saved.daily_limit.toLocaleString()} used (${saved.remaining.toLocaleString()} remaining)`
+        `Synced ${saved.api_name} quota: ${saved.used_count.toLocaleString()} / ${saved.daily_limit.toLocaleString()} used (${saved.remaining.toLocaleString()} remaining${resetPart})`
       );
       console.info(
         JSON.stringify({
@@ -362,45 +450,84 @@ async function maybeSyncQuota(nowMs: number): Promise<void> {
 }
 
 async function runPollCycle(): Promise<void> {
-  const nowMs = Date.now();
-  if (nowMs - pollerState.lastPruneMs >= 3_600_000 || pollerState.lastPruneMs === 0) {
+  const cycleStartMs = Date.now();
+  pollerState.cycleCount += 1;
+  const cycleNumber = pollerState.cycleCount;
+
+  if (cycleStartMs - pollerState.lastPruneMs >= 3_600_000 || pollerState.lastPruneMs === 0) {
     const prunedSeen = db.pruneOldSeenItems(30);
     const prunedQuota = db.pruneOldQuotaSnapshots(30);
     if (prunedSeen > 0 || prunedQuota > 0) {
       recordLog(
         'INFO',
         'db',
-        `Pruned old history: ${prunedSeen} seen_items, ${prunedQuota} quota snapshots`
+        `Pruned 30d+ history: ${prunedSeen} seen_items, ${prunedQuota} quota snapshots`
       );
     }
-    pollerState.lastPruneMs = nowMs;
+    pollerState.lastPruneMs = cycleStartMs;
   }
 
-  await maybeSyncQuota(nowMs);
+  await maybeSyncQuota(cycleStartMs);
 
   const enabledWatches = db.listWatches(true);
   if (enabledWatches.length === 0) {
     pollerState.lastPollAt = utcNowIso();
     pollerState.lastError = null;
+    if (
+      pollerState.lastIdleLoggedCycle === 0 ||
+      cycleNumber - pollerState.lastIdleLoggedCycle >= 15
+    ) {
+      pollerState.lastIdleLoggedCycle = cycleNumber;
+      recordLog(
+        'INFO',
+        'poller',
+        formatPollCycleLog({
+          cycleNumber,
+          watchesPolled: 0,
+          totalMatched: 0,
+          totalExcluded: 0,
+          totalNew: 0,
+          alertsSent: 0,
+          errorsCount: 0,
+          durationMs: Date.now() - cycleStartMs,
+          pollIntervalSeconds: POLL_INTERVAL_SECONDS,
+        })
+      );
+    }
     return;
   }
+
+  pollerState.lastIdleLoggedCycle = 0;
 
   if (!ebayClient.isConfigured()) {
     pollerState.lastError =
       'EBAY_CLIENT_ID and EBAY_CLIENT_SECRET are not configured in server environment.';
+    recordLog('WARNING', 'poller', `Cycle #${cycleNumber} skipped: ${pollerState.lastError}`);
     return;
   }
 
   let cycleError: string | null = null;
+  let totalMatched = 0;
+  let totalExcluded = 0;
+  let totalNew = 0;
+  let alertsSent = 0;
+  let errorsCount = 0;
+
   for (const watch of enabledWatches) {
     try {
       const prevErr = pollerState.lastError;
-      await pollSingleWatch(watch);
+      const metrics = await pollSingleWatch(watch, cycleNumber);
+      totalMatched += metrics.matched;
+      totalExcluded += metrics.excluded;
+      totalNew += metrics.newCount;
+      alertsSent += metrics.alertsSent;
       if (pollerState.lastError && pollerState.lastError !== prevErr) {
         cycleError = pollerState.lastError;
+        errorsCount += 1;
       }
     } catch (err) {
-      cycleError = `Watch #${watch.id} (${watch.name}): ${
+      errorsCount += 1;
+      cycleError = `Cycle #${cycleNumber} watch #${watch.id} "${watch.name}" failed: ${
         err instanceof Error ? err.message : String(err)
       }`;
       recordLog('ERROR', 'poller', cycleError);
@@ -411,6 +538,21 @@ async function runPollCycle(): Promise<void> {
   }
   pollerState.lastPollAt = utcNowIso();
   pollerState.lastError = cycleError;
+  recordLog(
+    'INFO',
+    'poller',
+    formatPollCycleLog({
+      cycleNumber,
+      watchesPolled: enabledWatches.length,
+      totalMatched,
+      totalExcluded,
+      totalNew,
+      alertsSent,
+      errorsCount,
+      durationMs: Date.now() - cycleStartMs,
+      pollIntervalSeconds: POLL_INTERVAL_SECONDS,
+    })
+  );
 }
 
 let pollTimer: NodeJS.Timeout | null = null;
@@ -452,7 +594,16 @@ async function startServer(): Promise<void> {
     try {
       const data = parseWatchPayload((req.body || {}) as Record<string, unknown>, true);
       const created = db.createWatch(data);
-      recordLog('INFO', 'watches', `Created watch #${created.id} "${created.name}" (${created.marketplace_id})`);
+      const mp = getMarketplace(created.marketplace_id);
+      const priceHint =
+        created.min_price !== null || created.max_price !== null
+          ? `, price=${created.min_price !== null ? `${mp.symbol}${created.min_price}` : 'any'}..${created.max_price !== null ? `${mp.symbol}${created.max_price}` : 'any'}`
+          : '';
+      recordLog(
+        'INFO',
+        'watches',
+        `Created watch #${created.id} "${created.name}" (${created.marketplace_id}, q="${created.query || created.aspect_filter}", topic=ntfy/${created.ntfy_topic}${priceHint})`
+      );
       res.status(201).json(created);
     } catch (err) {
       res.status(422).json({ detail: err instanceof Error ? err.message : 'Invalid watch payload.' });
@@ -477,7 +628,13 @@ async function startServer(): Promise<void> {
       // Allow partial toggle updates (e.g. { enabled: false }) as well as full form updates
       const keys = Object.keys(body);
       if (keys.length === 1 && keys[0] === 'enabled') {
-        const updated = db.updateWatch(watchId, { enabled: Boolean(body.enabled) });
+        const nextEnabled = Boolean(body.enabled);
+        const updated = db.updateWatch(watchId, { enabled: nextEnabled });
+        recordLog(
+          'INFO',
+          'watches',
+          `${nextEnabled ? 'Resumed' : 'Paused'} watch #${watchId} "${existing.name}"`
+        );
         res.json(updated);
         return;
       }
@@ -488,6 +645,11 @@ async function startServer(): Promise<void> {
       };
       const parsed = parseWatchPayload(mergedRaw, true);
       const updated = db.updateWatch(watchId, parsed);
+      recordLog(
+        'INFO',
+        'watches',
+        `Updated watch #${watchId} "${updated?.name ?? existing.name}" (${parsed.marketplace_id}, q="${parsed.query || parsed.aspect_filter}", topic=ntfy/${parsed.ntfy_topic})`
+      );
       res.json(updated);
     } catch (err) {
       res.status(422).json({ detail: err instanceof Error ? err.message : 'Invalid update payload.' });
@@ -500,12 +662,17 @@ async function startServer(): Promise<void> {
       res.status(400).json({ detail: 'Invalid watch ID.' });
       return;
     }
+    const existing = db.getWatch(watchId);
     const deleted = db.deleteWatch(watchId);
     if (!deleted) {
       res.status(404).json({ detail: 'Watch not found.' });
       return;
     }
-    recordLog('INFO', 'watches', `Deleted watch #${watchId}`);
+    recordLog(
+      'INFO',
+      'watches',
+      `Deleted watch #${watchId}${existing ? ` "${existing.name}"` : ''}`
+    );
     res.status(204).end();
   });
 
@@ -531,17 +698,25 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    const startedAt = Date.now();
     try {
       const result = await ebayClient.searchWatch(params, 10);
+      const elapsedMs = Date.now() - startedAt;
+      const strat = result.strategies_executed.join('+') || 'Normal';
       recordLog(
         'INFO',
         'preview',
-        `Preview "${params.query || params.aspect_filter}" (${params.marketplace_id}): ${result.items.length} shown, ${result.excluded_count} excluded`
+        `Preview "${params.query || params.aspect_filter}" (${params.marketplace_id}): ${result.items.length} shown (${result.excluded_count} excluded) via ${strat} in ${elapsedMs}ms`
       );
       res.json(result);
     } catch (err) {
+      const elapsedMs = Date.now() - startedAt;
       const msg = err instanceof Error ? err.message : 'Live eBay Browse API preview failed.';
-      recordLog('ERROR', 'preview', msg);
+      recordLog(
+        'ERROR',
+        'preview',
+        `Preview "${params.query || params.aspect_filter}" (${params.marketplace_id}) failed in ${elapsedMs}ms: ${msg}`
+      );
       if (err instanceof EbayCredentialsMissingError) {
         res.status(503).json({ detail: err.message });
         return;
@@ -570,11 +745,12 @@ async function startServer(): Promise<void> {
         clickUrl: 'https://www.ebay.co.uk',
         priority: 4,
       });
+      recordLog('INFO', 'ntfy', `Test push sent -> ntfy/${topic} for "${watchName}"`);
       res.json({ status: 'sent', topic });
     } catch (err) {
-      res.status(502).json({
-        detail: err instanceof Error ? err.message : 'Failed to deliver ntfy push notification.',
-      });
+      const msg = err instanceof Error ? err.message : 'Failed to deliver ntfy push notification.';
+      recordLog('ERROR', 'ntfy', `Test push failed -> ntfy/${topic} for "${watchName}": ${msg}`);
+      res.status(502).json({ detail: msg });
     }
   });
 
