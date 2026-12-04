@@ -3,6 +3,8 @@ import { BellRing, X } from 'lucide-react';
 import {
   EMPTY_WATCH_DRAFT,
   validateWatchDraft,
+  type AppSettings,
+  type AppSettingsInput,
   type PreviewResponse,
   type ServerStatus,
   type WatchConfig,
@@ -16,8 +18,9 @@ import { ProjectFilesView } from './components/ProjectFilesView';
 import { DeployGuideView } from './components/DeployGuideView';
 import { BrandLogo } from './components/BrandLogo';
 import { LogsPanel } from './components/LogsPanel';
+import { SettingsView } from './components/SettingsView';
 
-type ActiveTab = 'monitor' | 'files' | 'deploy';
+type ActiveTab = 'monitor' | 'settings' | 'files' | 'deploy';
 
 interface NotificationToast {
   id: number;
@@ -42,6 +45,8 @@ export default function App() {
   const [watches, setWatches] = useState<WatchConfig[]>([]);
   const [watchesLoading, setWatchesLoading] = useState<boolean>(true);
   const [serverStatus, setServerStatus] = useState<ServerStatus | null>(null);
+  const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
+  const [settingsLoading, setSettingsLoading] = useState<boolean>(true);
 
   const [draft, setDraft] = useState<WatchDraft>(EMPTY_WATCH_DRAFT);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -117,13 +122,60 @@ export default function App() {
     }
   }, [pushToast]);
 
+  const fetchSettings = useCallback(async () => {
+    try {
+      const res = await fetch('/api/settings');
+      if (!res.ok) return;
+      const data = (await res.json()) as AppSettings;
+      setAppSettings(data);
+    } catch {
+      // Keep previous settings if transient error
+    } finally {
+      setSettingsLoading(false);
+    }
+  }, []);
+
+  const handleSaveSettings = useCallback(
+    async (payload: AppSettingsInput): Promise<boolean> => {
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+          const msg = await parseErrorDetail(res, 'Failed to save settings.');
+          pushToast({ title: 'Could not save settings', body: msg, tone: 'error' });
+          return false;
+        }
+        const saved = (await res.json()) as AppSettings;
+        setAppSettings(saved);
+        await fetchStatus();
+        pushToast({
+          title: 'Poller settings saved',
+          body: `Active window: "${saved.active_profile_name ?? 'Schedule'}" @ every ${saved.active_poll_interval_seconds ?? 60}s.`,
+          tone: 'info',
+        });
+        return true;
+      } catch (err) {
+        pushToast({
+          title: 'Could not save settings',
+          body: err instanceof Error ? err.message : 'Network error.',
+          tone: 'error',
+        });
+        return false;
+      }
+    },
+    [fetchStatus, pushToast]
+  );
+
   useEffect(() => {
-    void Promise.all([fetchWatches(), fetchStatus()]);
+    void Promise.all([fetchWatches(), fetchStatus(), fetchSettings()]);
     const timer = window.setInterval(() => {
       void fetchStatus();
     }, 10_000);
     return () => window.clearInterval(timer);
-  }, [fetchWatches, fetchStatus]);
+  }, [fetchWatches, fetchStatus, fetchSettings]);
 
   useEffect(() => {
     if (!toast) return;
@@ -384,6 +436,19 @@ export default function App() {
             </button>
             <button
               type="button"
+              data-testid="nav-settings"
+              onClick={() => setActiveTab('settings')}
+              aria-current={activeTab === 'settings' ? 'page' : undefined}
+              className={`py-4 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'settings'
+                  ? 'border-sky-500 text-white'
+                  : 'border-transparent text-slate-400 hover:text-slate-100'
+              }`}
+            >
+              Settings
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab('files')}
               aria-current={activeTab === 'files' ? 'page' : undefined}
               className={`py-4 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
@@ -459,12 +524,21 @@ export default function App() {
           </div>
         )}
 
+        {activeTab === 'settings' && (
+          <SettingsView
+            settings={appSettings}
+            watches={watches}
+            isLoading={settingsLoading}
+            onSave={handleSaveSettings}
+          />
+        )}
+
         {activeTab === 'files' && <ProjectFilesView />}
 
         {activeTab === 'deploy' && (
           <DeployGuideView
             watches={watches}
-            serverPollIntervalSeconds={serverStatus?.poll_interval_seconds ?? 20}
+            serverPollIntervalSeconds={serverStatus?.poll_interval_seconds ?? 60}
           />
         )}
       </main>

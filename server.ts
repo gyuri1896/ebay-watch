@@ -3,14 +3,24 @@ import express, { type Request, type Response } from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  buildMarketplaceBatchChunks,
+  buildMergedKeywordQuery,
   DAILY_API_LIMIT,
+  deduplicateListings,
   estimateDailyApiCalls,
+  filterItemsForWatchLocally,
+  formatAspectFilter,
   formatPollCycleLog,
   formatWatchPollLog,
   getMarketplace,
   MARKETPLACES,
+  parseTimeToMinutes,
+  resolveCurrentSchedule,
+  type AppSettingsInput,
   type LogEntry,
   type LogLevel,
+  type PollScheduleProfile,
+  type PreviewItem,
   type WatchConfig,
 } from './src/lib/ebayEngine.ts';
 import { WatchDatabase, type WatchInput } from './server/db.ts';
@@ -237,6 +247,69 @@ function parseWatchPayload(body: Record<string, unknown>, requireSaveFields: boo
   };
 }
 
+function parseSettingsPayload(body: Record<string, unknown>): AppSettingsInput {
+  const batchSameMarketplace = Boolean(body.batch_same_marketplace);
+  const rawAspect = Number(body.aspect_poll_every_n_cycles ?? 3);
+  if (!Number.isFinite(rawAspect) || rawAspect < 1 || rawAspect > 20) {
+    throw new Error('aspect_poll_every_n_cycles must be an integer between 1 and 20.');
+  }
+  const aspectPollEveryNCycles = Math.round(rawAspect);
+
+  const scheduleTimezone = String(body.schedule_timezone ?? 'UTC').trim() || 'UTC';
+  if (scheduleTimezone.length > 64) {
+    throw new Error('Invalid schedule_timezone.');
+  }
+
+  const rawProfiles = body.profiles;
+  if (!Array.isArray(rawProfiles) || rawProfiles.length === 0) {
+    throw new Error('At least one polling schedule time window is required.');
+  }
+  if (rawProfiles.length > 12) {
+    throw new Error('You can configure at most 12 polling schedule time windows.');
+  }
+
+  const profiles: PollScheduleProfile[] = rawProfiles.map((raw, idx) => {
+    const item = (raw || {}) as Record<string, unknown>;
+    const name = String(item.name ?? '').trim();
+    if (!name || name.length > 60) {
+      throw new Error(`Time window #${idx + 1} requires a name (1-60 characters).`);
+    }
+    const startTime = String(item.start_time ?? '').trim();
+    const endTime = String(item.end_time ?? '').trim();
+    const startMin = parseTimeToMinutes(startTime);
+    const endMin = parseTimeToMinutes(endTime);
+    if (startMin === null || startMin >= 1440) {
+      throw new Error(`Time window "${name}" has an invalid start_time (expected HH:MM, 00:00-23:59).`);
+    }
+    if (endMin === null) {
+      throw new Error(`Time window "${name}" has an invalid end_time (expected HH:MM, 00:00-24:00).`);
+    }
+    const interval = Number(item.poll_interval_seconds);
+    if (!Number.isFinite(interval) || interval < 10 || interval > 3600) {
+      throw new Error(`Time window "${name}" poll_interval_seconds must be between 10 and 3600.`);
+    }
+    return {
+      name,
+      start_time: startTime,
+      end_time: endTime,
+      poll_interval_seconds: Math.round(interval),
+      enabled: item.enabled === undefined ? true : Boolean(item.enabled),
+      sort_order: idx,
+    };
+  });
+
+  if (!profiles.some((p) => p.enabled)) {
+    throw new Error('At least one polling schedule time window must be enabled.');
+  }
+
+  return {
+    batch_same_marketplace: batchSameMarketplace,
+    aspect_poll_every_n_cycles: aspectPollEveryNCycles,
+    schedule_timezone: scheduleTimezone,
+    profiles,
+  };
+}
+
 interface SingleWatchPollMetrics {
   matched: number;
   excluded: number;
@@ -244,15 +317,15 @@ interface SingleWatchPollMetrics {
   alertsSent: number;
 }
 
-async function pollSingleWatch(
-  watch: WatchConfig,
-  cycleNumber: number
-): Promise<SingleWatchPollMetrics> {
-  const startedAt = Date.now();
-  const pollLimit = !watch.seeded ? 50 : 20;
-  const result = await ebayClient.searchWatch(watch, pollLimit);
-  const durationMs = Date.now() - startedAt;
-  const items = result.items;
+async function processWatchItems(params: {
+  watch: WatchConfig;
+  cycleNumber: number;
+  items: PreviewItem[];
+  excludedCount: number;
+  strategies: string[];
+  durationMs: number;
+}): Promise<SingleWatchPollMetrics> {
+  const { watch, cycleNumber, items, excludedCount, strategies, durationMs } = params;
   const itemIds = items.map((i) => i.itemId).filter(Boolean);
   const mp = getMarketplace(watch.marketplace_id);
   const topItem = items[0];
@@ -272,10 +345,10 @@ async function pollSingleWatch(
         marketplaceId: watch.marketplace_id,
         isSeed: true,
         matchedCount: itemIds.length,
-        excludedCount: result.excluded_count,
+        excludedCount,
         seenCount: 0,
         newCount: 0,
-        strategies: result.strategies_executed,
+        strategies,
         durationMs,
         topItemTitle: topItem?.title,
         topItemPrice,
@@ -287,13 +360,13 @@ async function pollSingleWatch(
         watch_id: watch.id,
         name: watch.name,
         seeded_items: itemIds.length,
-        excluded: result.excluded_count,
+        excluded: excludedCount,
         duration_ms: durationMs,
       })
     );
     return {
       matched: itemIds.length,
-      excluded: result.excluded_count,
+      excluded: excludedCount,
       newCount: 0,
       alertsSent: 0,
     };
@@ -313,10 +386,10 @@ async function pollSingleWatch(
       marketplaceId: watch.marketplace_id,
       isSeed: false,
       matchedCount: items.length,
-      excludedCount: result.excluded_count,
+      excludedCount,
       seenCount,
       newCount: newItems.length,
-      strategies: result.strategies_executed,
+      strategies,
       durationMs,
       topItemTitle: topItem?.title,
       topItemPrice,
@@ -326,7 +399,7 @@ async function pollSingleWatch(
   if (newItems.length === 0) {
     return {
       matched: items.length,
-      excluded: result.excluded_count,
+      excluded: excludedCount,
       newCount: 0,
       alertsSent: 0,
     };
@@ -382,10 +455,33 @@ async function pollSingleWatch(
 
   return {
     matched: items.length,
-    excluded: result.excluded_count,
+    excluded: excludedCount,
     newCount: newItems.length,
     alertsSent,
   };
+}
+
+async function pollSingleWatch(
+  watch: WatchConfig,
+  cycleNumber: number,
+  includeAspect = true
+): Promise<SingleWatchPollMetrics> {
+  const startedAt = Date.now();
+  const pollLimit = !watch.seeded ? 50 : 20;
+  const effectiveIncludeAspect = !watch.seeded || includeAspect;
+  const result = await ebayClient.searchWatch(watch, pollLimit, {
+    includeKeyword: true,
+    includeAspect: effectiveIncludeAspect,
+  });
+  const durationMs = Date.now() - startedAt;
+  return processWatchItems({
+    watch,
+    cycleNumber,
+    items: result.items,
+    excludedCount: result.excluded_count,
+    strategies: result.strategies_executed,
+    durationMs,
+  });
 }
 
 let activeQuotaRefresh: Promise<ReturnType<typeof db.recordQuotaSnapshot>> | null = null;
@@ -449,10 +545,21 @@ async function maybeSyncQuota(nowMs: number): Promise<void> {
   }
 }
 
-async function runPollCycle(): Promise<void> {
+async function runPollCycle(): Promise<number> {
   const cycleStartMs = Date.now();
   pollerState.cycleCount += 1;
   const cycleNumber = pollerState.cycleCount;
+
+  const settings = db.getSettings();
+  const activeSchedule = resolveCurrentSchedule(
+    settings.profiles,
+    settings.schedule_timezone,
+    new Date(),
+    POLL_INTERVAL_SECONDS
+  );
+  const currentIntervalSec = activeSchedule.intervalSeconds;
+  const aspectEvery = Math.max(1, settings.aspect_poll_every_n_cycles);
+  const runAspectThisCycle = cycleNumber === 1 || (cycleNumber - 1) % aspectEvery === 0;
 
   if (cycleStartMs - pollerState.lastPruneMs >= 3_600_000 || pollerState.lastPruneMs === 0) {
     const prunedSeen = db.pruneOldSeenItems(30);
@@ -490,11 +597,11 @@ async function runPollCycle(): Promise<void> {
           alertsSent: 0,
           errorsCount: 0,
           durationMs: Date.now() - cycleStartMs,
-          pollIntervalSeconds: POLL_INTERVAL_SECONDS,
+          pollIntervalSeconds: currentIntervalSec,
         })
       );
     }
-    return;
+    return currentIntervalSec;
   }
 
   pollerState.lastIdleLoggedCycle = 0;
@@ -503,7 +610,7 @@ async function runPollCycle(): Promise<void> {
     pollerState.lastError =
       'EBAY_CLIENT_ID and EBAY_CLIENT_SECRET are not configured in server environment.';
     recordLog('WARNING', 'poller', `Cycle #${cycleNumber} skipped: ${pollerState.lastError}`);
-    return;
+    return currentIntervalSec;
   }
 
   let cycleError: string | null = null;
@@ -513,10 +620,10 @@ async function runPollCycle(): Promise<void> {
   let alertsSent = 0;
   let errorsCount = 0;
 
-  for (const watch of enabledWatches) {
+  const accumulateSingle = async (watch: WatchConfig, includeAspect: boolean) => {
     try {
       const prevErr = pollerState.lastError;
-      const metrics = await pollSingleWatch(watch, cycleNumber);
+      const metrics = await pollSingleWatch(watch, cycleNumber, includeAspect);
       totalMatched += metrics.matched;
       totalExcluded += metrics.excluded;
       totalNew += metrics.newCount;
@@ -535,7 +642,109 @@ async function runPollCycle(): Promise<void> {
         JSON.stringify({ event: 'watch_poll_error', watch_id: watch.id, error: cycleError })
       );
     }
+  };
+
+  if (settings.batch_same_marketplace) {
+    // 1. Seed unseeded watches individually so one noisy watch cannot starve another's seed list
+    const unseeded = enabledWatches.filter((w) => !w.seeded);
+    for (const watch of unseeded) {
+      await accumulateSingle(watch, true);
+    }
+
+    // 2. Partition seeded watches into keyword-eligible vs aspect-only
+    const seeded = enabledWatches.filter((w) => w.seeded);
+    const seededKeyword = seeded.filter((w) =>
+      Boolean(buildMergedKeywordQuery(w.query, w.enable_typo_search, w.aliases))
+    );
+    const seededAspectOnly = seeded.filter(
+      (w) => !buildMergedKeywordQuery(w.query, w.enable_typo_search, w.aliases)
+    );
+
+    const chunks = buildMarketplaceBatchChunks(seededKeyword);
+    for (const chunk of chunks) {
+      if (chunk.watches.length < 2) {
+        for (const watch of chunk.watches) {
+          await accumulateSingle(watch, runAspectThisCycle);
+        }
+        continue;
+      }
+
+      try {
+        const batchResult = await ebayClient.searchMarketplaceBatch(chunk);
+        recordLog(
+          'INFO',
+          'poller',
+          `Cycle #${cycleNumber} [BATCH] ${chunk.marketplace_id} (${chunk.watches.length} watches -> 1 API call): ${batchResult.items.length} fetched in ${batchResult.durationMs}ms`
+        );
+
+        for (const watch of chunk.watches) {
+          try {
+            const prevErr = pollerState.lastError;
+            const localFiltered = filterItemsForWatchLocally(batchResult.items, watch);
+            let combinedItems = localFiltered.kept;
+            let excludedCount = localFiltered.excluded;
+            const strategies: string[] = ['Batched'];
+
+            const hasAspect = Boolean(formatAspectFilter(watch.category_ids, watch.aspect_filter));
+            if (hasAspect && runAspectThisCycle) {
+              const aspectRes = await ebayClient.searchWatch(watch, 20, {
+                includeKeyword: false,
+                includeAspect: true,
+              });
+              combinedItems = deduplicateListings([...combinedItems, ...aspectRes.items]);
+              excludedCount += aspectRes.excluded_count;
+              strategies.push('Hidden/Aspect');
+            }
+
+            const metrics = await processWatchItems({
+              watch,
+              cycleNumber,
+              items: combinedItems,
+              excludedCount,
+              strategies,
+              durationMs: batchResult.durationMs,
+            });
+            totalMatched += metrics.matched;
+            totalExcluded += metrics.excluded;
+            totalNew += metrics.newCount;
+            alertsSent += metrics.alertsSent;
+            if (pollerState.lastError && pollerState.lastError !== prevErr) {
+              cycleError = pollerState.lastError;
+              errorsCount += 1;
+            }
+          } catch (err) {
+            errorsCount += 1;
+            cycleError = `Cycle #${cycleNumber} watch #${watch.id} "${watch.name}" failed: ${
+              err instanceof Error ? err.message : String(err)
+            }`;
+            recordLog('ERROR', 'poller', cycleError);
+          }
+        }
+      } catch (err) {
+        errorsCount += 1;
+        cycleError = `Cycle #${cycleNumber} [BATCH] ${chunk.marketplace_id} failed: ${
+          err instanceof Error ? err.message : String(err)
+        }`;
+        recordLog('ERROR', 'poller', cycleError);
+      }
+    }
+
+    for (const watch of seededAspectOnly) {
+      if (!runAspectThisCycle) continue;
+      await accumulateSingle(watch, true);
+    }
+  } else {
+    for (const watch of enabledWatches) {
+      const hasKeyword = Boolean(
+        buildMergedKeywordQuery(watch.query, watch.enable_typo_search, watch.aliases)
+      );
+      if (!hasKeyword && watch.seeded && !runAspectThisCycle) {
+        continue;
+      }
+      await accumulateSingle(watch, runAspectThisCycle);
+    }
   }
+
   pollerState.lastPollAt = utcNowIso();
   pollerState.lastError = cycleError;
   recordLog(
@@ -550,26 +759,50 @@ async function runPollCycle(): Promise<void> {
       alertsSent,
       errorsCount,
       durationMs: Date.now() - cycleStartMs,
-      pollIntervalSeconds: POLL_INTERVAL_SECONDS,
+      pollIntervalSeconds: currentIntervalSec,
     })
   );
+  return currentIntervalSec;
 }
 
 let pollTimer: NodeJS.Timeout | null = null;
+let pollInFlight = false;
+let pollLoopFn: (() => Promise<void>) | null = null;
+
+function reschedulePollLoop(delayMs = 500): void {
+  if (!pollerState.running || !pollLoopFn) return;
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  if (!pollInFlight) {
+    pollTimer = setTimeout(() => {
+      void pollLoopFn?.();
+    }, Math.max(100, delayMs));
+  }
+}
+
 function startBackgroundPoller(): void {
   pollerState.running = true;
   const loop = async () => {
+    if (pollInFlight) return;
+    pollInFlight = true;
     const start = Date.now();
+    let intervalSeconds = POLL_INTERVAL_SECONDS;
     try {
-      await runPollCycle();
+      intervalSeconds = await runPollCycle();
     } catch (err) {
       pollerState.lastError = err instanceof Error ? err.message : String(err);
     } finally {
+      pollInFlight = false;
       const elapsed = Date.now() - start;
-      const delay = Math.max(1000, POLL_INTERVAL_SECONDS * 1000 - elapsed);
-      pollTimer = setTimeout(loop, delay);
+      const delay = Math.max(1000, intervalSeconds * 1000 - elapsed);
+      pollTimer = setTimeout(() => {
+        void loop();
+      }, delay);
     }
   };
+  pollLoopFn = loop;
   void loop();
 }
 
@@ -769,15 +1002,68 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.get('/api/settings', (_req: Request, res: Response) => {
+    const settings = db.getSettings();
+    const active = resolveCurrentSchedule(
+      settings.profiles,
+      settings.schedule_timezone,
+      new Date(),
+      POLL_INTERVAL_SECONDS
+    );
+    res.json({
+      ...settings,
+      active_profile_name: active.profileName,
+      active_poll_interval_seconds: active.intervalSeconds,
+    });
+  });
+
+  app.put('/api/settings', (req: Request, res: Response) => {
+    try {
+      const parsed = parseSettingsPayload((req.body || {}) as Record<string, unknown>);
+      const saved = db.saveSettings(parsed);
+      const active = resolveCurrentSchedule(
+        saved.profiles,
+        saved.schedule_timezone,
+        new Date(),
+        POLL_INTERVAL_SECONDS
+      );
+      recordLog(
+        'INFO',
+        'settings',
+        `Settings saved: batching=${saved.batch_same_marketplace ? 'ON' : 'OFF'}, aspect_every=${saved.aspect_poll_every_n_cycles}x, tz=${saved.schedule_timezone}, windows=${saved.profiles.length} (active: "${active.profileName}" @ ${active.intervalSeconds}s)`
+      );
+      reschedulePollLoop(400);
+      res.json({
+        ...saved,
+        active_profile_name: active.profileName,
+        active_poll_interval_seconds: active.intervalSeconds,
+      });
+    } catch (err) {
+      res.status(422).json({
+        detail: err instanceof Error ? err.message : 'Invalid settings payload.',
+      });
+    }
+  });
+
   app.get('/api/status', (_req: Request, res: Response) => {
     const watches = db.listWatches();
+    const settings = db.getSettings();
+    const active = resolveCurrentSchedule(
+      settings.profiles,
+      settings.schedule_timezone,
+      new Date(),
+      POLL_INTERVAL_SECONDS
+    );
     const activeCount = watches.filter((w) => w.enabled).length;
     const latestQuota = db.getLatestQuotaSnapshot();
     const apiCalls24h = latestQuota ? latestQuota.used_count : ebayClient.getApiCalls24h();
     const apiDailyLimit = latestQuota ? latestQuota.daily_limit : DAILY_API_LIMIT;
     res.json({
       poller_running: pollerState.running,
-      poll_interval_seconds: POLL_INTERVAL_SECONDS,
+      poll_interval_seconds: active.intervalSeconds,
+      active_profile_name: active.profileName,
+      batch_same_marketplace: settings.batch_same_marketplace,
+      aspect_poll_every_n_cycles: settings.aspect_poll_every_n_cycles,
       quota_check_interval_seconds: QUOTA_CHECK_INTERVAL_SECONDS,
       active_watches: activeCount,
       total_watches: watches.length,
@@ -789,7 +1075,11 @@ async function startServer(): Promise<void> {
       api_quota_fetched_at: latestQuota ? latestQuota.fetched_at : null,
       api_quota_source: latestQuota ? 'ebay_api' : 'local_fallback',
       api_quota_error: pollerState.lastQuotaError,
-      estimated_daily_calls: estimateDailyApiCalls(watches, POLL_INTERVAL_SECONDS),
+      estimated_daily_calls: estimateDailyApiCalls(watches, active.intervalSeconds, {
+        batchSameMarketplace: settings.batch_same_marketplace,
+        aspectPollEveryNCycles: settings.aspect_poll_every_n_cycles,
+        scheduleProfiles: settings.profiles,
+      }),
       last_error: pollerState.lastError,
       ebay_configured: ebayClient.isConfigured(),
       ntfy_configured: Boolean(resolveNtfyBaseUrl()),

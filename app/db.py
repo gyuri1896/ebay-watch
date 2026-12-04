@@ -90,8 +90,48 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_api_quota_snapshots_fetched_at
                     ON api_quota_snapshots (fetched_at);
+
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    batch_same_marketplace INTEGER NOT NULL DEFAULT 0,
+                    aspect_poll_every_n_cycles INTEGER NOT NULL DEFAULT 3,
+                    schedule_timezone TEXT NOT NULL DEFAULT 'UTC',
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS poll_schedule_profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    start_time TEXT NOT NULL,
+                    end_time TEXT NOT NULL,
+                    poll_interval_seconds INTEGER NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    sort_order INTEGER NOT NULL DEFAULT 0
+                );
                 """
             )
+            now = _utc_now_iso()
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO app_settings (
+                    id, batch_same_marketplace, aspect_poll_every_n_cycles,
+                    schedule_timezone, updated_at
+                ) VALUES (1, 0, 3, 'UTC', ?)
+                """,
+                (now,),
+            )
+            cnt_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM poll_schedule_profiles"
+            ).fetchone()
+            if not cnt_row or int(cnt_row["cnt"]) == 0:
+                conn.execute(
+                    """
+                    INSERT INTO poll_schedule_profiles (
+                        name, start_time, end_time, poll_interval_seconds, enabled, sort_order
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    ("All Day (Default)", "00:00", "24:00", 60, 1, 0),
+                )
 
     @staticmethod
     def _row_to_watch(row: sqlite3.Row) -> dict[str, Any]:
@@ -355,3 +395,97 @@ class Database:
                 (cutoff,),
             )
             return cur.rowcount
+
+    def get_settings(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT batch_same_marketplace, aspect_poll_every_n_cycles,
+                       schedule_timezone, updated_at
+                FROM app_settings
+                WHERE id = 1
+                """
+            ).fetchone()
+            profile_rows = conn.execute(
+                """
+                SELECT id, name, start_time, end_time, poll_interval_seconds,
+                       enabled, sort_order
+                FROM poll_schedule_profiles
+                ORDER BY sort_order ASC, id ASC
+                """
+            ).fetchall()
+
+        profiles = [
+            {
+                "id": int(p["id"]),
+                "name": str(p["name"]),
+                "start_time": str(p["start_time"]),
+                "end_time": str(p["end_time"]),
+                "poll_interval_seconds": max(5, int(p["poll_interval_seconds"])),
+                "enabled": bool(p["enabled"]),
+                "sort_order": int(p["sort_order"]),
+            }
+            for p in profile_rows
+        ]
+        if not profiles:
+            profiles = [
+                {
+                    "name": "All Day (Default)",
+                    "start_time": "00:00",
+                    "end_time": "24:00",
+                    "poll_interval_seconds": 60,
+                    "enabled": True,
+                    "sort_order": 0,
+                }
+            ]
+
+        return {
+            "batch_same_marketplace": bool(row["batch_same_marketplace"]) if row else False,
+            "aspect_poll_every_n_cycles": max(1, int(row["aspect_poll_every_n_cycles"])) if row else 3,
+            "schedule_timezone": str(row["schedule_timezone"] or "UTC") if row else "UTC",
+            "updated_at": str(row["updated_at"]) if row else _utc_now_iso(),
+            "profiles": profiles,
+        }
+
+    def save_settings(self, data: dict[str, Any]) -> dict[str, Any]:
+        now = _utc_now_iso()
+        batch_enabled = 1 if data.get("batch_same_marketplace") else 0
+        aspect_cycles = max(1, min(20, int(data.get("aspect_poll_every_n_cycles") or 3)))
+        timezone_str = str(data.get("schedule_timezone") or "UTC").strip() or "UTC"
+        profiles = list(data.get("profiles") or [])
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_settings (
+                    id, batch_same_marketplace, aspect_poll_every_n_cycles,
+                    schedule_timezone, updated_at
+                ) VALUES (1, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    batch_same_marketplace = excluded.batch_same_marketplace,
+                    aspect_poll_every_n_cycles = excluded.aspect_poll_every_n_cycles,
+                    schedule_timezone = excluded.schedule_timezone,
+                    updated_at = excluded.updated_at
+                """,
+                (batch_enabled, aspect_cycles, timezone_str, now),
+            )
+            conn.execute("DELETE FROM poll_schedule_profiles")
+            conn.executemany(
+                """
+                INSERT INTO poll_schedule_profiles (
+                    name, start_time, end_time, poll_interval_seconds, enabled, sort_order
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        str(p.get("name") or f"Window {idx + 1}").strip() or f"Window {idx + 1}",
+                        str(p.get("start_time") or "00:00").strip(),
+                        str(p.get("end_time") or "24:00").strip(),
+                        max(10, min(3600, int(p.get("poll_interval_seconds") or 60))),
+                        1 if p.get("enabled", True) else 0,
+                        idx,
+                    )
+                    for idx, p in enumerate(profiles)
+                ],
+            )
+        return self.get_settings()

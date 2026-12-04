@@ -1,9 +1,10 @@
 import {
   applyExcludeFilter,
   buildBrowseFilter,
+  buildMergedKeywordQuery,
   buildTypoAliasQuery,
+  classifyAndFilterKeywordItems,
   deduplicateListings,
-  filterItemsByTitleRelevance,
   formatAspectFilter,
   getMarketplace,
   MARKETPLACES,
@@ -12,6 +13,7 @@ import {
   type MatchSource,
   type PreviewItem,
   type PreviewResponse,
+  type WatchBatchChunk,
 } from '../src/lib/ebayEngine.ts';
 
 const EBAY_OAUTH_URL = 'https://api.ebay.com/identity/v1/oauth2/token';
@@ -42,6 +44,8 @@ export interface EbayRawItemSummary {
   bidCount?: number;
   buyingOptions?: string[];
   condition?: string;
+  conditionId?: string;
+  categories?: Array<{ categoryId?: string }>;
   image?: { imageUrl?: string };
   thumbnailImages?: Array<{ imageUrl?: string }>;
   additionalImages?: Array<{ imageUrl?: string }>;
@@ -94,6 +98,12 @@ export function normalizeEbayItem(
       ? raw.bidCount
       : undefined;
 
+  const categoryIds = Array.isArray(raw.categories)
+    ? raw.categories
+        .map((c) => (c?.categoryId ? String(c.categoryId).trim() : ''))
+        .filter(Boolean)
+    : undefined;
+
   return {
     itemId: String(raw.itemId || ''),
     title: String(raw.title || 'Untitled Listing'),
@@ -103,6 +113,8 @@ export function normalizeEbayItem(
     buyingOptions: Array.isArray(raw.buyingOptions) ? raw.buyingOptions.map(String) : [],
     bidCount,
     condition: String(raw.condition || ''),
+    conditionId: raw.conditionId ? String(raw.conditionId) : undefined,
+    categoryIds: categoryIds && categoryIds.length > 0 ? categoryIds : undefined,
     thumbnail: normalizeImageUrl(String(rawThumb)),
     itemWebUrl: String(raw.itemWebUrl || ''),
     itemCreationDate: String(raw.itemCreationDate || raw.itemOriginDate || ''),
@@ -309,7 +321,13 @@ export class LiveEbayBrowseClient {
     }
   }
 
-  async searchWatch(watch: LiveSearchParams, limit = 20): Promise<PreviewResponse> {
+  async searchWatch(
+    watch: LiveSearchParams,
+    limit = 20,
+    options: { includeKeyword?: boolean; includeAspect?: boolean } = {}
+  ): Promise<PreviewResponse> {
+    const includeKeyword = options.includeKeyword !== false;
+    const includeAspect = options.includeAspect !== false;
     const marketplaceId = watch.marketplace_id || 'EBAY_GB';
     const query = (watch.query || '').trim();
     const categoryIds = (watch.category_ids || '')
@@ -326,10 +344,23 @@ export class LiveEbayBrowseClient {
       condition_ids: watch.condition_ids,
     });
 
-    const requestedLimit = Math.max(1, Math.min(50, Math.floor(limit)));
-    // Fetch a larger raw page in the same 1 API call so local title relevance &
-    // exclude filters still yield up to `requestedLimit` clean matches.
-    const rawFetchLimit = Math.min(50, Math.max(requestedLimit, requestedLimit * 3));
+    const requestedLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const generatedTypoQuery = buildTypoAliasQuery(
+      query,
+      Boolean(watch.enable_typo_search),
+      watch.aliases || ''
+    );
+    // Option 1: merge Normal + Typo/Alias into 1 single Browse API call
+    const mergedKeywordQuery = buildMergedKeywordQuery(
+      query,
+      Boolean(watch.enable_typo_search),
+      watch.aliases || ''
+    );
+    const hasMergedMultiTerm = Boolean(query && generatedTypoQuery);
+    const rawFetchLimit = Math.min(
+      hasMergedMultiTerm ? 100 : 60,
+      Math.max(requestedLimit, requestedLimit * (hasMergedMultiTerm ? 4 : 3))
+    );
 
     const baseParams: Record<string, string> = {
       sort: 'newlyListed',
@@ -338,53 +369,52 @@ export class LiveEbayBrowseClient {
     if (categoryIds) baseParams.category_ids = categoryIds;
     if (browseFilter) baseParams.filter = browseFilter;
 
-    const generatedTypoQuery = buildTypoAliasQuery(
-      query,
-      Boolean(watch.enable_typo_search),
-      watch.aliases || ''
-    );
     const formattedAspectFilter = formatAspectFilter(categoryIds, watch.aspect_filter || '');
-
-    const subqueries: Array<{ source: MatchSource; params: Record<string, string> }> = [];
-    if (query) {
-      subqueries.push({ source: 'Normal', params: { ...baseParams, q: query } });
-    }
-    if (generatedTypoQuery) {
-      subqueries.push({
-        source: 'Typo/Alias',
-        params: { ...baseParams, q: generatedTypoQuery },
-      });
-    }
-    if (formattedAspectFilter) {
-      const aspectParams: Record<string, string> = {
-        ...baseParams,
-        aspect_filter: formattedAspectFilter,
-      };
-      subqueries.push({ source: 'Hidden/Aspect', params: aspectParams });
-    }
 
     const collected: PreviewItem[] = [];
     let totalExcluded = 0;
     const strategies: MatchSource[] = [];
+    let apiCallsUsed = 0;
 
-    for (const sub of subqueries) {
-      strategies.push(sub.source);
-      const rawItems = await this.executeBrowseRequest(marketplaceId, sub.params);
+    if (includeKeyword && mergedKeywordQuery) {
+      if (query) strategies.push('Normal');
+      if (generatedTypoQuery) strategies.push('Typo/Alias');
+      apiCallsUsed += 1;
+      const rawItems = await this.executeBrowseRequest(marketplaceId, {
+        ...baseParams,
+        q: mergedKeywordQuery,
+      });
+      const defaultSource: MatchSource = query ? 'Normal' : 'Typo/Alias';
       const normalized = rawItems.map((raw) =>
-        normalizeEbayItem(raw, sub.source, marketplaceId)
+        normalizeEbayItem(raw, defaultSource, marketplaceId)
       );
-      const titleFiltered = filterItemsByTitleRelevance(
+      const classified = classifyAndFilterKeywordItems(
         normalized,
-        sub.source,
         query,
         Boolean(watch.enable_typo_search),
         watch.aliases || ''
       );
       const { kept, dropped } = applyExcludeFilter(
-        titleFiltered.kept,
+        classified.kept,
         watch.exclude_keywords || ''
       );
-      totalExcluded += titleFiltered.dropped + dropped;
+      totalExcluded += classified.dropped + dropped;
+      collected.push(...kept);
+    }
+
+    if (includeAspect && formattedAspectFilter) {
+      strategies.push('Hidden/Aspect');
+      apiCallsUsed += 1;
+      const aspectParams: Record<string, string> = {
+        ...baseParams,
+        aspect_filter: formattedAspectFilter,
+      };
+      const rawItems = await this.executeBrowseRequest(marketplaceId, aspectParams);
+      const normalized = rawItems.map((raw) =>
+        normalizeEbayItem(raw, 'Hidden/Aspect', marketplaceId)
+      );
+      const { kept, dropped } = applyExcludeFilter(normalized, watch.exclude_keywords || '');
+      totalExcluded += dropped;
       collected.push(...kept);
     }
 
@@ -392,12 +422,38 @@ export class LiveEbayBrowseClient {
 
     return {
       items: deduped,
-      generated_typo_query: generatedTypoQuery,
+      generated_typo_query: hasMergedMultiTerm ? mergedKeywordQuery : generatedTypoQuery,
       formatted_aspect_filter: formattedAspectFilter,
       browse_filter: browseFilter,
       strategies_executed: strategies,
       excluded_count: totalExcluded,
-      api_calls_used: subqueries.length,
+      api_calls_used: apiCallsUsed,
+    };
+  }
+
+  /**
+   * Option 2: Execute 1 single-page (limit=200) Browse API call for a batch of
+   * keyword watches sharing the same marketplace, then route locally per watch.
+   */
+  async searchMarketplaceBatch<T>(
+    chunk: WatchBatchChunk<T>
+  ): Promise<{ items: PreviewItem[]; durationMs: number }> {
+    const started = Date.now();
+    const params: Record<string, string> = {
+      sort: 'newlyListed',
+      limit: '200',
+      q: chunk.combined_query,
+    };
+    if (chunk.category_ids) params.category_ids = chunk.category_ids;
+    if (chunk.browse_filter) params.filter = chunk.browse_filter;
+
+    const rawItems = await this.executeBrowseRequest(chunk.marketplace_id, params);
+    const normalized = rawItems.map((raw) =>
+      normalizeEbayItem(raw, 'Normal', chunk.marketplace_id)
+    );
+    return {
+      items: normalized,
+      durationMs: Date.now() - started,
     };
   }
 

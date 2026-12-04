@@ -26,9 +26,15 @@ from app.ebay import (
     DAILY_API_LIMIT,
     MARKETPLACES,
     EbayBrowseClient,
+    build_marketplace_batch_chunks,
+    build_merged_keyword_query,
     estimate_daily_api_calls,
+    filter_items_for_watch_locally,
+    format_aspect_filter,
     get_marketplace,
     list_marketplaces,
+    parse_time_to_minutes,
+    resolve_current_schedule,
 )
 
 load_dotenv()
@@ -44,6 +50,7 @@ ntfy_logger = logging.getLogger("ebay_monitor.ntfy")
 quota_logger = logging.getLogger("ebay_monitor.quota")
 preview_logger = logging.getLogger("ebay_monitor.preview")
 watches_logger = logging.getLogger("ebay_monitor.watches")
+settings_logger = logging.getLogger("ebay_monitor.settings")
 db_logger = logging.getLogger("ebay_monitor.db")
 
 MAX_LOG_ENTRIES = 300
@@ -303,6 +310,55 @@ class TestNotifyRequest(BaseModel):
         return topic
 
 
+class PollScheduleProfileModel(BaseModel):
+    id: int | None = None
+    name: str = Field(..., min_length=1, max_length=60)
+    start_time: str = Field(..., min_length=5, max_length=5)
+    end_time: str = Field(..., min_length=5, max_length=5)
+    poll_interval_seconds: int = Field(..., ge=10, le=3600)
+    enabled: bool = Field(default=True)
+    sort_order: int | None = None
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Time window name cannot be empty.")
+        return cleaned
+
+    @field_validator("start_time")
+    @classmethod
+    def validate_start_time(cls, v: str) -> str:
+        cleaned = v.strip()
+        mins = parse_time_to_minutes(cleaned)
+        if mins is None or mins >= 1440:
+            raise ValueError("start_time must be HH:MM between 00:00 and 23:59.")
+        return cleaned
+
+    @field_validator("end_time")
+    @classmethod
+    def validate_end_time(cls, v: str) -> str:
+        cleaned = v.strip()
+        mins = parse_time_to_minutes(cleaned)
+        if mins is None:
+            raise ValueError("end_time must be HH:MM between 00:00 and 24:00.")
+        return cleaned
+
+
+class AppSettingsUpdate(BaseModel):
+    batch_same_marketplace: bool = Field(default=False)
+    aspect_poll_every_n_cycles: int = Field(default=3, ge=1, le=20)
+    schedule_timezone: str = Field(default="UTC", min_length=1, max_length=64)
+    profiles: list[PollScheduleProfileModel] = Field(..., min_length=1, max_length=12)
+
+    @model_validator(mode="after")
+    def validate_profiles(self) -> "AppSettingsUpdate":
+        if not any(p.enabled for p in self.profiles):
+            raise ValueError("At least one polling schedule time window must be enabled.")
+        return self
+
+
 class PollerState:
     def __init__(self) -> None:
         self.running: bool = False
@@ -314,6 +370,7 @@ class PollerState:
         self.cycle_count: int = 0
         self.last_idle_logged_cycle: int = 0
         self.quota_lock: asyncio.Lock = asyncio.Lock()
+        self.wake_event: asyncio.Event = asyncio.Event()
         self.task: asyncio.Task[None] | None = None
 
 
@@ -431,19 +488,16 @@ async def send_ntfy_alert(
         resp.raise_for_status()
 
 
-async def _poll_single_watch(watch: dict[str, Any], cycle_number: int) -> dict[str, int]:
+async def _process_watch_items(
+    watch: dict[str, Any],
+    cycle_number: int,
+    items: list[dict[str, Any]],
+    excluded_count: int,
+    strategies: list[str],
+    elapsed_ms: int,
+) -> dict[str, int]:
     watch_id = int(watch["id"])
-    loop = asyncio.get_running_loop()
-    started = loop.time()
-    # Seed a deeper window (50) on first poll (still 1 API call) so sold items
-    # don't shift older listings into the top 20 and trigger false alerts.
-    poll_limit = 50 if not watch["seeded"] else 20
-    result = await ebay_client.search_watch(watch, limit=poll_limit)
-    elapsed_ms = int(round((loop.time() - started) * 1000))
-    items = result["items"]
-    excluded_count = int(result.get("excluded_count") or 0)
-    strategies = result.get("strategies_executed") or ["Normal"]
-    strat_label = "+".join(strategies)
+    strat_label = "+".join(strategies) if strategies else "Normal"
     item_ids = [item["itemId"] for item in items if item.get("itemId")]
     mp = get_marketplace(watch["marketplace_id"])
 
@@ -560,21 +614,67 @@ async def _poll_single_watch(watch: dict[str, Any], cycle_number: int) -> dict[s
     }
 
 
+async def _poll_single_watch(
+    watch: dict[str, Any],
+    cycle_number: int,
+    include_aspect: bool = True,
+) -> dict[str, int]:
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    poll_limit = 50 if not watch["seeded"] else 20
+    effective_aspect = (not watch["seeded"]) or include_aspect
+    result = await ebay_client.search_watch(
+        watch,
+        limit=poll_limit,
+        include_keyword=True,
+        include_aspect=effective_aspect,
+    )
+    elapsed_ms = int(round((loop.time() - started) * 1000))
+    return await _process_watch_items(
+        watch=watch,
+        cycle_number=cycle_number,
+        items=result["items"],
+        excluded_count=int(result.get("excluded_count") or 0),
+        strategies=result.get("strategies_executed") or ["Normal"],
+        elapsed_ms=elapsed_ms,
+    )
+
+
 async def poll_loop() -> None:
     """Background asyncio poller querying eBay Browse API for all enabled watches."""
     poller_state.running = True
+    initial_settings = await asyncio.to_thread(db.get_settings)
+    initial_sched = resolve_current_schedule(
+        initial_settings["profiles"],
+        initial_settings["schedule_timezone"],
+        fallback_seconds=POLL_INTERVAL_SECONDS,
+    )
     logger.info(
-        "Poller started (poll=%ss, quota_check=%ss)",
-        POLL_INTERVAL_SECONDS,
+        'Poller started (active="%s" @ %ss, batching=%s, aspect_every=%sx, quota_check=%ss)',
+        initial_sched["profile_name"],
+        initial_sched["interval_seconds"],
+        "ON" if initial_settings["batch_same_marketplace"] else "OFF",
+        initial_settings["aspect_poll_every_n_cycles"],
         QUOTA_CHECK_INTERVAL_SECONDS,
     )
 
     try:
         while True:
+            poller_state.wake_event.clear()
             loop = asyncio.get_running_loop()
             cycle_start = loop.time()
             poller_state.cycle_count += 1
             cycle_number = poller_state.cycle_count
+
+            settings = await asyncio.to_thread(db.get_settings)
+            active_sched = resolve_current_schedule(
+                settings["profiles"],
+                settings["schedule_timezone"],
+                fallback_seconds=POLL_INTERVAL_SECONDS,
+            )
+            current_interval = int(active_sched["interval_seconds"])
+            aspect_every = max(1, int(settings["aspect_poll_every_n_cycles"]))
+            run_aspect_this_cycle = (cycle_number == 1) or ((cycle_number - 1) % aspect_every == 0)
 
             # Prune seen_items & api_quota_snapshots older than 30 days once per hour
             if cycle_start - poller_state.last_prune_at >= 3600 or poller_state.last_prune_at == 0:
@@ -606,7 +706,7 @@ async def poll_loop() -> None:
                         poller_logger.info(
                             "Cycle #%s idle: 0 active watches enabled (next poll in %ss)",
                             cycle_number,
-                            POLL_INTERVAL_SECONDS,
+                            current_interval,
                         )
                 else:
                     poller_state.last_idle_logged_cycle = 0
@@ -617,10 +717,11 @@ async def poll_loop() -> None:
                     alerts_sent = 0
                     errors_count = 0
 
-                    for watch in enabled_watches:
+                    async def _run_single(w: dict[str, Any], inc_aspect: bool) -> None:
+                        nonlocal cycle_had_error, total_matched, total_excluded, total_new, alerts_sent, errors_count
                         try:
                             prev_err = poller_state.last_error
-                            metrics = await _poll_single_watch(watch, cycle_number)
+                            metrics = await _poll_single_watch(w, cycle_number, include_aspect=inc_aspect)
                             total_matched += metrics["matched"]
                             total_excluded += metrics["excluded"]
                             total_new += metrics["new"]
@@ -631,14 +732,142 @@ async def poll_loop() -> None:
                         except Exception as exc:
                             cycle_had_error = True
                             errors_count += 1
-                            poller_state.last_error = f"Watch #{watch['id']} ({watch['name']}): {exc}"
+                            poller_state.last_error = f"Watch #{w['id']} ({w['name']}): {exc}"
                             poller_logger.error(
                                 'Cycle #%s watch #%s "%s" failed: %s',
                                 cycle_number,
-                                watch["id"],
-                                watch["name"],
+                                w["id"],
+                                w["name"],
                                 exc,
                             )
+
+                    if settings["batch_same_marketplace"]:
+                        unseeded = [w for w in enabled_watches if not w["seeded"]]
+                        for w in unseeded:
+                            await _run_single(w, True)
+
+                        seeded = [w for w in enabled_watches if w["seeded"]]
+                        seeded_keyword = [
+                            w
+                            for w in seeded
+                            if build_merged_keyword_query(
+                                w.get("query") or "",
+                                bool(w.get("enable_typo_search")),
+                                w.get("aliases"),
+                            )
+                        ]
+                        seeded_aspect_only = [
+                            w
+                            for w in seeded
+                            if not build_merged_keyword_query(
+                                w.get("query") or "",
+                                bool(w.get("enable_typo_search")),
+                                w.get("aliases"),
+                            )
+                        ]
+
+                        chunks = build_marketplace_batch_chunks(seeded_keyword)
+                        for chunk in chunks:
+                            chunk_watches = chunk["watches"]
+                            if len(chunk_watches) < 2:
+                                for w in chunk_watches:
+                                    await _run_single(w, run_aspect_this_cycle)
+                                continue
+
+                            try:
+                                batch_start = loop.time()
+                                raw_batch_items = await ebay_client.search_marketplace_batch(chunk)
+                                batch_ms = int(round((loop.time() - batch_start) * 1000))
+                                poller_logger.info(
+                                    "Cycle #%s [BATCH] %s (%s watches -> 1 API call): %s fetched in %sms",
+                                    cycle_number,
+                                    chunk["marketplace_id"],
+                                    len(chunk_watches),
+                                    len(raw_batch_items),
+                                    batch_ms,
+                                )
+
+                                for w in chunk_watches:
+                                    try:
+                                        prev_err = poller_state.last_error
+                                        kept, excluded_c = filter_items_for_watch_locally(
+                                            raw_batch_items, w
+                                        )
+                                        strategies = ["Batched"]
+                                        has_aspect = bool(
+                                            format_aspect_filter(
+                                                w.get("category_ids"), w.get("aspect_filter")
+                                            )
+                                        )
+                                        if has_aspect and run_aspect_this_cycle:
+                                            aspect_res = await ebay_client.search_watch(
+                                                w,
+                                                limit=20,
+                                                include_keyword=False,
+                                                include_aspect=True,
+                                            )
+                                            seen_local = {i["itemId"] for i in kept if i.get("itemId")}
+                                            for a_item in aspect_res["items"]:
+                                                aid = a_item.get("itemId")
+                                                if aid and aid not in seen_local:
+                                                    seen_local.add(aid)
+                                                    kept.append(a_item)
+                                            excluded_c += int(aspect_res.get("excluded_count") or 0)
+                                            strategies.append("Hidden/Aspect")
+
+                                        metrics = await _process_watch_items(
+                                            watch=w,
+                                            cycle_number=cycle_number,
+                                            items=kept,
+                                            excluded_count=excluded_c,
+                                            strategies=strategies,
+                                            elapsed_ms=batch_ms,
+                                        )
+                                        total_matched += metrics["matched"]
+                                        total_excluded += metrics["excluded"]
+                                        total_new += metrics["new"]
+                                        alerts_sent += metrics["alerts_sent"]
+                                        if poller_state.last_error != prev_err:
+                                            cycle_had_error = True
+                                            errors_count += 1
+                                    except Exception as exc:
+                                        cycle_had_error = True
+                                        errors_count += 1
+                                        poller_state.last_error = f"Watch #{w['id']} ({w['name']}): {exc}"
+                                        poller_logger.error(
+                                            'Cycle #%s watch #%s "%s" failed: %s',
+                                            cycle_number,
+                                            w["id"],
+                                            w["name"],
+                                            exc,
+                                        )
+                            except Exception as exc:
+                                cycle_had_error = True
+                                errors_count += 1
+                                poller_state.last_error = f"Batch {chunk['marketplace_id']}: {exc}"
+                                poller_logger.error(
+                                    "Cycle #%s [BATCH] %s failed: %s",
+                                    cycle_number,
+                                    chunk["marketplace_id"],
+                                    exc,
+                                )
+
+                        for w in seeded_aspect_only:
+                            if not run_aspect_this_cycle:
+                                continue
+                            await _run_single(w, True)
+                    else:
+                        for watch in enabled_watches:
+                            has_kw = bool(
+                                build_merged_keyword_query(
+                                    watch.get("query") or "",
+                                    bool(watch.get("enable_typo_search")),
+                                    watch.get("aliases"),
+                                )
+                            )
+                            if not has_kw and watch["seeded"] and not run_aspect_this_cycle:
+                                continue
+                            await _run_single(watch, run_aspect_this_cycle)
 
                     poller_state.last_poll_at = _utc_now_iso()
                     if not cycle_had_error:
@@ -659,15 +888,18 @@ async def poll_loop() -> None:
                         alert_word,
                         err_part,
                         cycle_ms,
-                        POLL_INTERVAL_SECONDS,
+                        current_interval,
                     )
             except Exception as exc:
                 poller_state.last_error = str(exc)
                 poller_logger.error("Cycle #%s error: %s", cycle_number, exc)
 
             elapsed = loop.time() - cycle_start
-            sleep_for = max(1.0, POLL_INTERVAL_SECONDS - elapsed)
-            await asyncio.sleep(sleep_for)
+            sleep_for = max(1.0, current_interval - elapsed)
+            try:
+                await asyncio.wait_for(poller_state.wake_event.wait(), timeout=sleep_for)
+            except asyncio.TimeoutError:
+                pass
     except asyncio.CancelledError:
         poller_logger.info("Poller stopped")
         raise
@@ -874,19 +1106,74 @@ async def api_refresh_quota() -> dict[str, Any]:
         ) from exc
 
 
+@app.get("/api/settings")
+async def api_get_settings() -> dict[str, Any]:
+    settings = await asyncio.to_thread(db.get_settings)
+    active = resolve_current_schedule(
+        settings["profiles"],
+        settings["schedule_timezone"],
+        fallback_seconds=POLL_INTERVAL_SECONDS,
+    )
+    return {
+        **settings,
+        "active_profile_name": active["profile_name"],
+        "active_poll_interval_seconds": active["interval_seconds"],
+    }
+
+
+@app.put("/api/settings")
+async def api_save_settings(payload: AppSettingsUpdate) -> dict[str, Any]:
+    saved = await asyncio.to_thread(db.save_settings, payload.model_dump())
+    active = resolve_current_schedule(
+        saved["profiles"],
+        saved["schedule_timezone"],
+        fallback_seconds=POLL_INTERVAL_SECONDS,
+    )
+    settings_logger.info(
+        'Settings saved: batching=%s, aspect_every=%sx, tz=%s, windows=%s (active: "%s" @ %ss)',
+        "ON" if saved["batch_same_marketplace"] else "OFF",
+        saved["aspect_poll_every_n_cycles"],
+        saved["schedule_timezone"],
+        len(saved["profiles"]),
+        active["profile_name"],
+        active["interval_seconds"],
+    )
+    poller_state.wake_event.set()
+    return {
+        **saved,
+        "active_profile_name": active["profile_name"],
+        "active_poll_interval_seconds": active["interval_seconds"],
+    }
+
+
 @app.get("/api/status")
 async def api_status() -> dict[str, Any]:
     watches = await asyncio.to_thread(db.list_watches)
+    settings = await asyncio.to_thread(db.get_settings)
+    active = resolve_current_schedule(
+        settings["profiles"],
+        settings["schedule_timezone"],
+        fallback_seconds=POLL_INTERVAL_SECONDS,
+    )
     latest_quota = await asyncio.to_thread(db.get_latest_quota_snapshot)
     active_count = sum(1 for w in watches if w["enabled"])
-    estimated_daily = estimate_daily_api_calls(watches, POLL_INTERVAL_SECONDS)
+    estimated_daily = estimate_daily_api_calls(
+        watches,
+        int(active["interval_seconds"]),
+        batch_same_marketplace=bool(settings["batch_same_marketplace"]),
+        aspect_poll_every_n_cycles=int(settings["aspect_poll_every_n_cycles"]),
+        schedule_profiles=settings["profiles"],
+    )
     api_calls_24h = (
         latest_quota["used_count"] if latest_quota else ebay_client.get_api_calls_24h()
     )
     api_daily_limit = latest_quota["daily_limit"] if latest_quota else DAILY_API_LIMIT
     return {
         "poller_running": poller_state.running,
-        "poll_interval_seconds": POLL_INTERVAL_SECONDS,
+        "poll_interval_seconds": int(active["interval_seconds"]),
+        "active_profile_name": active["profile_name"],
+        "batch_same_marketplace": bool(settings["batch_same_marketplace"]),
+        "aspect_poll_every_n_cycles": int(settings["aspect_poll_every_n_cycles"]),
         "quota_check_interval_seconds": QUOTA_CHECK_INTERVAL_SECONDS,
         "active_watches": active_count,
         "total_watches": len(watches),

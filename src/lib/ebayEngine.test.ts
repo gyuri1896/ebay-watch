@@ -3,19 +3,26 @@ import assert from 'node:assert/strict';
 import {
   applyExcludeFilter,
   buildBrowseFilter,
+  buildMarketplaceBatchChunks,
+  buildMergedKeywordQuery,
   buildTypoAliasQuery,
+  classifyAndFilterKeywordItems,
+  computeScheduledPollsPerDay,
   countWatchSubqueries,
   deduplicateListings,
   estimateDailyApiCalls,
   filterItemsByTitleRelevance,
+  filterItemsForWatchLocally,
   formatAspectFilter,
   formatListingDate,
   formatPollCycleLog,
   formatWatchPollLog,
   generateTypoVariants,
   parseRateLimitsResponse,
+  resolveScheduleAtMinute,
   safeExternalUrl,
   validateWatchDraft,
+  type PollScheduleProfile,
   type PreviewItem,
   type WatchConfig,
   type WatchDraft,
@@ -182,8 +189,11 @@ test('estimateDailyApiCalls counts active sub-queries accurately', () => {
     },
   ];
 
-  assert.equal(countWatchSubqueries(watches[0]), 3);
-  assert.equal(estimateDailyApiCalls(watches, 60), 4320);
+  // Option 1 merges Normal + Typo/Alias into 1 API call; Aspect adds 1 = 2 calls/cycle
+  assert.equal(countWatchSubqueries(watches[0]), 2);
+  assert.equal(estimateDailyApiCalls(watches, 60), 2880);
+  // Option 3: aspect every 3 cycles -> 1 + 1/3 = 1.3333 * 1440 = 1920 calls/day
+  assert.equal(estimateDailyApiCalls(watches, 60, { aspectPollEveryNCycles: 3 }), 1920);
 });
 
 test('validateWatchDraft and safeExternalUrl enforce input hygiene', () => {
@@ -454,5 +464,220 @@ test('formatWatchPollLog and formatPollCycleLog include poll counts, strategies,
   });
   assert.ok(idleLine.includes('Cycle #1 idle: 0 active watches enabled (next poll in 20s)'));
 });
+
+test('Option 1: buildMergedKeywordQuery & classifyAndFilterKeywordItems merge Normal+Typo into 1 call and tag sources locally', () => {
+  const merged = buildMergedKeywordQuery('RTX 3090', true, 'GA102');
+  assert.ok(merged.startsWith('(') && merged.endsWith(')'));
+  assert.ok(merged.includes('"RTX 3090"'), 'Primary query included');
+  assert.ok(merged.includes('RTX3090'), 'Typo variant included');
+  assert.ok(merged.includes('GA102'), 'Custom alias included');
+
+  const rawItems: Array<{ title: string; match_source: 'Normal' | 'Typo/Alias' | 'Hidden/Aspect' }> = [
+    { title: 'ASUS TUF RTX 3090 24GB GPU', match_source: 'Normal' },
+    { title: 'MSI RTX3090 Gaming X Trio', match_source: 'Normal' },
+    { title: 'NVIDIA GA102 24GB Graphics Card', match_source: 'Normal' },
+    { title: 'JH3090 Dacia Gearbox', match_source: 'Normal' },
+  ];
+
+  const classified = classifyAndFilterKeywordItems(rawItems, 'RTX 3090', true, 'GA102');
+  assert.equal(classified.dropped, 1, 'Drops unrelated synonym spam');
+  assert.equal(classified.kept.length, 3);
+  assert.equal(classified.kept[0].match_source, 'Normal');
+  assert.equal(classified.kept[1].match_source, 'Typo/Alias');
+  assert.equal(classified.kept[2].match_source, 'Typo/Alias');
+});
+
+test('Option 2: buildMarketplaceBatchChunks & filterItemsForWatchLocally safely combine and locally filter watches', () => {
+  const w3090: WatchConfig = {
+    id: 1,
+    name: 'RTX 3090 UK',
+    query: 'RTX 3090',
+    marketplace_id: 'EBAY_GB',
+    category_ids: '27386',
+    min_price: 400,
+    max_price: 1000,
+    buying_options: 'FIXED_PRICE',
+    condition_ids: '3000',
+    enable_typo_search: false,
+    aliases: '',
+    aspect_filter: '',
+    exclude_keywords: 'box only',
+    ntfy_topic: 'gpus',
+    enabled: true,
+    seeded: true,
+    created_at: '2026-12-01T00:00:00Z',
+  };
+  const w5090: WatchConfig = {
+    ...w3090,
+    id: 2,
+    name: 'RTX 5090 UK',
+    query: 'RTX 5090',
+    min_price: 1500,
+    max_price: 5000,
+    condition_ids: '1000',
+  };
+  const wUs: WatchConfig = {
+    ...w3090,
+    id: 3,
+    name: 'RTX 3090 US',
+    marketplace_id: 'EBAY_US',
+    min_price: null,
+    max_price: 900,
+  };
+
+  const chunks = buildMarketplaceBatchChunks([w3090, w5090, wUs]);
+  assert.equal(chunks.length, 2, 'Groups EBAY_GB into 1 chunk and EBAY_US into 1 chunk');
+  const gbChunk = chunks.find((c) => c.marketplace_id === 'EBAY_GB');
+  assert.ok(gbChunk);
+  assert.equal(gbChunk.watches.length, 2);
+  assert.ok(gbChunk.browse_filter.includes('price:[400..5000]'), 'Uses widest safe price range');
+  assert.ok(gbChunk.browse_filter.includes('conditionIds:{3000|1000}'));
+
+  const batchItems: PreviewItem[] = [
+    {
+      itemId: 'v1|1|0',
+      title: 'EVGA RTX 3090 24GB Used',
+      price: 650,
+      currency: 'GBP',
+      symbol: '£',
+      buyingOptions: ['FIXED_PRICE'],
+      condition: 'Used',
+      conditionId: '3000',
+      categoryIds: ['27386'],
+      thumbnail: '',
+      itemWebUrl: 'https://www.ebay.co.uk/itm/1',
+      itemCreationDate: '2026-12-01T12:00:00Z',
+      match_source: 'Normal',
+    },
+    {
+      itemId: 'v1|2|0',
+      title: 'Overpriced RTX 3090 24GB',
+      price: 2400,
+      currency: 'GBP',
+      symbol: '£',
+      buyingOptions: ['FIXED_PRICE'],
+      condition: 'Used',
+      conditionId: '3000',
+      categoryIds: ['27386'],
+      thumbnail: '',
+      itemWebUrl: 'https://www.ebay.co.uk/itm/2',
+      itemCreationDate: '2026-12-01T12:01:00Z',
+      match_source: 'Normal',
+    },
+    {
+      itemId: 'v1|3|0',
+      title: 'RTX 3090 Retail Box Only',
+      price: 450,
+      currency: 'GBP',
+      symbol: '£',
+      buyingOptions: ['FIXED_PRICE'],
+      condition: 'Used',
+      conditionId: '3000',
+      categoryIds: ['27386'],
+      thumbnail: '',
+      itemWebUrl: 'https://www.ebay.co.uk/itm/3',
+      itemCreationDate: '2026-12-01T12:02:00Z',
+      match_source: 'Normal',
+    },
+    {
+      itemId: 'v1|4|0',
+      title: 'NVIDIA RTX 5090 Founders Edition New',
+      price: 2200,
+      currency: 'GBP',
+      symbol: '£',
+      buyingOptions: ['FIXED_PRICE'],
+      condition: 'New',
+      conditionId: '1000',
+      categoryIds: ['27386'],
+      thumbnail: '',
+      itemWebUrl: 'https://www.ebay.co.uk/itm/4',
+      itemCreationDate: '2026-12-01T12:03:00Z',
+      match_source: 'Normal',
+    },
+  ];
+
+  const routed3090 = filterItemsForWatchLocally(batchItems, w3090);
+  assert.equal(routed3090.kept.length, 1);
+  assert.equal(routed3090.kept[0].itemId, 'v1|1|0', 'Enforces exact 3090 max_price and exclude_keywords locally');
+  assert.equal(routed3090.excluded, 1);
+
+  const routed5090 = filterItemsForWatchLocally(batchItems, w5090);
+  assert.equal(routed5090.kept.length, 1);
+  assert.equal(routed5090.kept[0].itemId, 'v1|4|0');
+
+  // Batch estimate cuts 2 GB watches -> 1 call/cycle + 1 US watch = 2 calls/cycle (2880/day @ 60s)
+  assert.equal(estimateDailyApiCalls([w3090, w5090, wUs], 60, { batchSameMarketplace: false }), 4320);
+  assert.equal(estimateDailyApiCalls([w3090, w5090, wUs], 60, { batchSameMarketplace: true }), 2880);
+});
+
+test('Schedule profiles: shorter windows override 24h default, overnight wraps work, and daily polls are weighted', () => {
+  const profiles: PollScheduleProfile[] = [
+    { name: 'All Day (Default)', start_time: '00:00', end_time: '24:00', poll_interval_seconds: 60, enabled: true },
+    { name: 'Night Quiet', start_time: '23:00', end_time: '07:00', poll_interval_seconds: 300, enabled: true },
+    { name: 'Peak Evening', start_time: '19:00', end_time: '21:00', poll_interval_seconds: 30, enabled: true },
+  ];
+
+  // 02:00 (120m) -> inside overnight Night Quiet (8h < 24h)
+  const at2am = resolveScheduleAtMinute(profiles, 2 * 60);
+  assert.equal(at2am.profileName, 'Night Quiet');
+  assert.equal(at2am.intervalSeconds, 300);
+
+  // 23:30 (1410m) -> inside overnight Night Quiet
+  const at2330 = resolveScheduleAtMinute(profiles, 23 * 60 + 30);
+  assert.equal(at2330.profileName, 'Night Quiet');
+  assert.equal(at2330.intervalSeconds, 300);
+
+  // 12:00 (720m) -> All Day (Default)
+  const atNoon = resolveScheduleAtMinute(profiles, 12 * 60);
+  assert.equal(atNoon.profileName, 'All Day (Default)');
+  assert.equal(atNoon.intervalSeconds, 60);
+
+  // 20:00 (1200m) -> Peak Evening (2h < 24h)
+  const at8pm = resolveScheduleAtMinute(profiles, 20 * 60);
+  assert.equal(at8pm.profileName, 'Peak Evening');
+  assert.equal(at8pm.intervalSeconds, 30);
+
+  // Expected polls/day: 8h @ 300s (96) + 2h @ 30s (240) + 14h @ 60s (840) = 1176
+  const polls = computeScheduledPollsPerDay(profiles, 60);
+  assert.equal(Math.round(polls), 1176);
+});
+
+test('WatchDatabase seeds default All Day 60s schedule and persists updated settings in SQLite', () => {
+  const db = new WatchDatabase(':memory:');
+  try {
+    const initial = db.getSettings();
+    assert.equal(initial.batch_same_marketplace, false);
+    assert.equal(initial.aspect_poll_every_n_cycles, 3);
+    assert.equal(initial.schedule_timezone, 'UTC');
+    assert.equal(initial.profiles.length, 1);
+    assert.equal(initial.profiles[0].name, 'All Day (Default)');
+    assert.equal(initial.profiles[0].start_time, '00:00');
+    assert.equal(initial.profiles[0].end_time, '24:00');
+    assert.equal(initial.profiles[0].poll_interval_seconds, 60);
+
+    const saved = db.saveSettings({
+      batch_same_marketplace: true,
+      aspect_poll_every_n_cycles: 5,
+      schedule_timezone: 'Europe/London',
+      profiles: [
+        { name: 'All Day (Default)', start_time: '00:00', end_time: '24:00', poll_interval_seconds: 60, enabled: true },
+        { name: 'Night Quiet', start_time: '00:00', end_time: '07:00', poll_interval_seconds: 300, enabled: true },
+      ],
+    });
+    assert.equal(saved.batch_same_marketplace, true);
+    assert.equal(saved.aspect_poll_every_n_cycles, 5);
+    assert.equal(saved.schedule_timezone, 'Europe/London');
+    assert.equal(saved.profiles.length, 2);
+    assert.equal(saved.profiles[1].name, 'Night Quiet');
+    assert.equal(saved.profiles[1].poll_interval_seconds, 300);
+
+    const reloaded = db.getSettings();
+    assert.equal(reloaded.batch_same_marketplace, true);
+    assert.equal(reloaded.profiles.length, 2);
+  } finally {
+    db.close();
+  }
+});
+
 
 

@@ -55,17 +55,29 @@ export function StatusBar({
       className="border-b border-slate-800 bg-[#111827]"
     >
       <div className="max-w-[1400px] mx-auto px-4 sm:px-6 py-3 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-x-6 gap-y-3 text-xs">
-        <div className="flex flex-col gap-0.5">
+        <div className="flex flex-col gap-0.5 min-w-0">
           <span className="text-slate-400">Poller Health</span>
-          <div className="flex items-center gap-2 font-semibold">
-            <span className={pollerRunning ? 'text-emerald-400' : 'text-amber-400'}>
+          <div className="flex items-center gap-2 font-semibold min-w-0">
+            <span className={pollerRunning ? 'text-emerald-400 shrink-0' : 'text-amber-400 shrink-0'}>
               {status ? (pollerRunning ? 'Running' : 'Stopped') : 'Connecting...'}
             </span>
-            <span aria-hidden="true" className="text-slate-600">·</span>
-            <span className="font-mono tabular-nums text-slate-300 font-normal">
+            <span aria-hidden="true" className="text-slate-600 shrink-0">·</span>
+            <span
+              data-testid="status-poll-interval"
+              className="font-mono tabular-nums text-slate-300 font-normal shrink-0"
+            >
               every {pollIntervalSeconds}s
             </span>
           </div>
+          {status?.active_profile_name && (
+            <span
+              data-testid="status-active-profile"
+              className="text-[10px] font-mono text-slate-500 truncate"
+              title={`Active schedule profile: ${status.active_profile_name}`}
+            >
+              {status.active_profile_name}
+            </span>
+          )}
         </div>
 
         <div className="flex flex-col gap-0.5">
@@ -160,6 +172,11 @@ export function StatusBar({
               </span>
             )}
           </div>
+          {status?.batch_same_marketplace && (
+            <span className="text-[10px] font-mono text-sky-400/90">
+              Region batching ON
+            </span>
+          )}
         </div>
       </div>
 

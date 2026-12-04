@@ -67,6 +67,8 @@ export interface PreviewItem {
   buyingOptions: string[];
   bidCount?: number;
   condition: string;
+  conditionId?: string;
+  categoryIds?: string[];
   thumbnail: string;
   itemWebUrl: string;
   itemCreationDate: string;
@@ -94,9 +96,66 @@ export interface ApiQuotaSnapshot {
   fetched_at: string;
 }
 
+export interface PollScheduleProfile {
+  id?: number;
+  name: string;
+  start_time: string;
+  end_time: string;
+  poll_interval_seconds: number;
+  enabled: boolean;
+  sort_order?: number;
+}
+
+export interface AppSettings {
+  batch_same_marketplace: boolean;
+  aspect_poll_every_n_cycles: number;
+  schedule_timezone: string;
+  updated_at: string;
+  profiles: PollScheduleProfile[];
+  active_profile_name?: string;
+  active_poll_interval_seconds?: number;
+}
+
+export interface AppSettingsInput {
+  batch_same_marketplace: boolean;
+  aspect_poll_every_n_cycles: number;
+  schedule_timezone: string;
+  profiles: PollScheduleProfile[];
+}
+
+export const SCHEDULE_TIMEZONES: string[] = [
+  'UTC',
+  'Europe/London',
+  'Europe/Dublin',
+  'Europe/Berlin',
+  'Europe/Paris',
+  'Europe/Rome',
+  'Europe/Madrid',
+  'America/New_York',
+  'America/Chicago',
+  'America/Denver',
+  'America/Los_Angeles',
+  'America/Toronto',
+  'Australia/Sydney',
+];
+
+export const DEFAULT_POLL_PROFILES: PollScheduleProfile[] = [
+  {
+    name: 'All Day (Default)',
+    start_time: '00:00',
+    end_time: '24:00',
+    poll_interval_seconds: 60,
+    enabled: true,
+    sort_order: 0,
+  },
+];
+
 export interface ServerStatus {
   poller_running: boolean;
   poll_interval_seconds: number;
+  active_profile_name?: string;
+  batch_same_marketplace?: boolean;
+  aspect_poll_every_n_cycles?: number;
   quota_check_interval_seconds: number;
   active_watches: number;
   total_watches: number;
@@ -294,6 +353,73 @@ export function buildTypoAliasQuery(
   return `(${formatted.join(',')})`;
 }
 
+/**
+ * Option 1: Build a single merged eBay OR-query combining the primary query,
+ * auto-generated typo variants, and custom aliases into 1 Browse API call.
+ */
+export function collectWatchKeywordTerms(
+  query: string,
+  enableTypoSearch: boolean,
+  aliases = '',
+  maxTerms = 18
+): string[] {
+  const terms: string[] = [];
+  const seen = new Set<string>();
+
+  const push = (term: string) => {
+    const c = normalizeWhitespace(term);
+    const key = c.toLowerCase();
+    if (c && !seen.has(key)) {
+      seen.add(key);
+      terms.push(c);
+    }
+  };
+
+  const cleanedQuery = normalizeWhitespace(query);
+  if (cleanedQuery) {
+    push(cleanedQuery);
+  }
+
+  if (enableTypoSearch && cleanedQuery) {
+    for (const v of generateTypoVariants(cleanedQuery)) {
+      push(v);
+    }
+  }
+
+  for (const alias of parseCsvTerms(aliases)) {
+    push(alias);
+  }
+
+  return terms.slice(0, maxTerms);
+}
+
+export function buildMergedKeywordQuery(
+  query: string,
+  enableTypoSearch: boolean,
+  aliases = ''
+): string {
+  const terms = collectWatchKeywordTerms(query, enableTypoSearch, aliases, 18);
+  if (terms.length === 0) return '';
+  const formatted = terms.map(formatOrTerm);
+  if (formatted.length === 1) return formatted[0];
+  return `(${formatted.join(',')})`;
+}
+
+export function formatCombinedOrTerms(terms: string[]): string {
+  const seen = new Set<string>();
+  const formatted: string[] = [];
+  for (const raw of terms) {
+    const clean = normalizeWhitespace(raw);
+    const key = clean.toLowerCase();
+    if (!clean || seen.has(key)) continue;
+    seen.add(key);
+    formatted.push(formatOrTerm(clean));
+  }
+  if (formatted.length === 0) return '';
+  if (formatted.length === 1) return formatted[0];
+  return `(${formatted.join(',')})`;
+}
+
 export function buildBrowseFilter(params: {
   marketplace_id: string;
   min_price: number | null;
@@ -418,6 +544,259 @@ export function applyExcludeFilter<T extends { title: string }>(
   return { kept, dropped };
 }
 
+/**
+ * Option 1 classifier: classify items returned by a merged Normal + Typo/Alias
+ * single Browse API call into 'Normal' vs 'Typo/Alias', dropping synonym spam.
+ */
+export function classifyAndFilterKeywordItems<T extends { title: string; match_source: MatchSource }>(
+  items: T[],
+  query: string,
+  enableTypoSearch: boolean,
+  aliases: string
+): { kept: T[]; dropped: number } {
+  const cleanedQuery = normalizeWhitespace(query);
+  const normalCandidates: string[] = [];
+  if (cleanedQuery) {
+    normalCandidates.push(cleanedQuery);
+  }
+
+  const typoCandidates: string[] = [];
+  if (enableTypoSearch && cleanedQuery) {
+    typoCandidates.push(...generateTypoVariants(cleanedQuery));
+  }
+  typoCandidates.push(...parseCsvTerms(aliases));
+
+  // If typo/alias is NOT enabled, allow joined form (e.g. "RTX3090" for "RTX 3090") as Normal
+  if (cleanedQuery && typoCandidates.length === 0) {
+    const joined = cleanedQuery.replace(/\s+/g, '');
+    if (joined.toLowerCase() !== cleanedQuery.toLowerCase()) {
+      normalCandidates.push(joined);
+    }
+  }
+
+  if (normalCandidates.length === 0 && typoCandidates.length === 0) {
+    return { kept: items, dropped: 0 };
+  }
+
+  const kept: T[] = [];
+  let dropped = 0;
+  for (const item of items) {
+    if (normalCandidates.some((phrase) => titleMatchesPhrase(item.title, phrase))) {
+      kept.push({ ...item, match_source: 'Normal' });
+    } else if (typoCandidates.some((phrase) => titleMatchesPhrase(item.title, phrase))) {
+      kept.push({ ...item, match_source: 'Typo/Alias' });
+    } else {
+      dropped += 1;
+    }
+  }
+  return { kept, dropped };
+}
+
+/**
+ * Option 2 local filter: when multiple watches on the same marketplace share a
+ * single batched Browse API call, strictly enforce each individual watch's
+ * price, buying options, condition, category, title relevance, and exclude rules.
+ */
+export function filterItemsForWatchLocally(
+  items: PreviewItem[],
+  watch: Pick<
+    WatchConfig,
+    | 'query'
+    | 'min_price'
+    | 'max_price'
+    | 'buying_options'
+    | 'condition_ids'
+    | 'category_ids'
+    | 'enable_typo_search'
+    | 'aliases'
+    | 'exclude_keywords'
+  >
+): { kept: PreviewItem[]; excluded: number } {
+  const allowedOptions = parseCsvTerms(watch.buying_options).map((o) => o.toUpperCase());
+  const allowedConditions = new Set(
+    parseCsvTerms(watch.condition_ids).filter((c) => /^\d+$/.test(c))
+  );
+  const allowedCategories = new Set(
+    parseCsvTerms(watch.category_ids).filter((c) => /^\d+$/.test(c))
+  );
+
+  // First classify by title relevance for this watch (unrelated watches' items are not counted as excluded)
+  const { kept: titleMatched } = classifyAndFilterKeywordItems(
+    items,
+    watch.query,
+    watch.enable_typo_search,
+    watch.aliases
+  );
+
+  const specMatched: PreviewItem[] = [];
+  for (const item of titleMatched) {
+    if (watch.min_price !== null && (item.price === null || item.price < watch.min_price)) {
+      continue;
+    }
+    if (watch.max_price !== null && (item.price === null || item.price > watch.max_price)) {
+      continue;
+    }
+    if (allowedOptions.length > 0 && item.buyingOptions.length > 0) {
+      const upperOpts = item.buyingOptions.map((o) => o.toUpperCase());
+      if (!allowedOptions.some((req) => upperOpts.includes(req))) {
+        continue;
+      }
+    }
+    if (allowedConditions.size > 0 && item.conditionId) {
+      if (!allowedConditions.has(String(item.conditionId))) {
+        continue;
+      }
+    }
+    if (allowedCategories.size > 0 && Array.isArray(item.categoryIds) && item.categoryIds.length > 0) {
+      if (!item.categoryIds.some((cid) => allowedCategories.has(String(cid)))) {
+        continue;
+      }
+    }
+    specMatched.push(item);
+  }
+
+  const { kept: afterExclude, dropped: excludeDropped } = applyExcludeFilter(
+    specMatched,
+    watch.exclude_keywords
+  );
+  return { kept: deduplicateListings(afterExclude), excluded: excludeDropped };
+}
+
+export interface WatchBatchChunk<T> {
+  marketplace_id: string;
+  watches: T[];
+  combined_query: string;
+  browse_filter: string;
+  category_ids: string;
+}
+
+/**
+ * Option 2 planner: group keyword watches sharing a marketplace into 1 combined
+ * Browse API call (splitting only if combined OR-query exceeds safe term/length caps).
+ */
+export function buildMarketplaceBatchChunks<
+  T extends Pick<
+    WatchConfig,
+    | 'marketplace_id'
+    | 'query'
+    | 'enable_typo_search'
+    | 'aliases'
+    | 'min_price'
+    | 'max_price'
+    | 'buying_options'
+    | 'condition_ids'
+    | 'category_ids'
+  >
+>(watches: T[], maxTermsPerBatch = 20, maxQueryLength = 320): WatchBatchChunk<T>[] {
+  const byMarketplace = new Map<string, T[]>();
+  for (const w of watches) {
+    const terms = collectWatchKeywordTerms(w.query, w.enable_typo_search, w.aliases, 12);
+    if (terms.length === 0) continue;
+    const mp = w.marketplace_id || 'EBAY_GB';
+    const arr = byMarketplace.get(mp) ?? [];
+    arr.push(w);
+    byMarketplace.set(mp, arr);
+  }
+
+  const chunks: WatchBatchChunk<T>[] = [];
+  for (const [marketplaceId, mpWatches] of byMarketplace.entries()) {
+    let currentWatches: T[] = [];
+    let currentTerms: string[] = [];
+
+    const flush = () => {
+      if (currentWatches.length === 0) return;
+      const combinedQuery = formatCombinedOrTerms(currentTerms);
+
+      // Widest safe price range: only apply a bound if ALL watches in chunk specify it
+      const allHaveMin = currentWatches.every((w) => w.min_price !== null);
+      const allHaveMax = currentWatches.every((w) => w.max_price !== null);
+      const minPrice = allHaveMin
+        ? Math.min(...currentWatches.map((w) => Number(w.min_price)))
+        : null;
+      const maxPrice = allHaveMax
+        ? Math.max(...currentWatches.map((w) => Number(w.max_price)))
+        : null;
+
+      // Union buying options only if all watches specify buying options
+      const allHaveOpts = currentWatches.every((w) => parseCsvTerms(w.buying_options).length > 0);
+      const buyingOptions = allHaveOpts
+        ? Array.from(
+            new Set(
+              currentWatches.flatMap((w) =>
+                parseCsvTerms(w.buying_options).map((o) => o.toUpperCase())
+              )
+            )
+          ).join(',')
+        : '';
+
+      // Union condition IDs only if all watches specify condition IDs
+      const allHaveConds = currentWatches.every((w) =>
+        parseCsvTerms(w.condition_ids).some((c) => /^\d+$/.test(c))
+      );
+      const conditionIds = allHaveConds
+        ? Array.from(
+            new Set(
+              currentWatches.flatMap((w) =>
+                parseCsvTerms(w.condition_ids).filter((c) => /^\d+$/.test(c))
+              )
+            )
+          ).join(',')
+        : '';
+
+      // Union category IDs only if all watches specify category IDs
+      const allHaveCats = currentWatches.every((w) =>
+        parseCsvTerms(w.category_ids).some((c) => /^\d+$/.test(c))
+      );
+      const categoryIds = allHaveCats
+        ? Array.from(
+            new Set(
+              currentWatches.flatMap((w) =>
+                parseCsvTerms(w.category_ids).filter((c) => /^\d+$/.test(c))
+              )
+            )
+          ).join(',')
+        : '';
+
+      const browseFilter = buildBrowseFilter({
+        marketplace_id: marketplaceId,
+        min_price: minPrice,
+        max_price: maxPrice,
+        buying_options: buyingOptions,
+        condition_ids: conditionIds,
+      });
+
+      chunks.push({
+        marketplace_id: marketplaceId,
+        watches: currentWatches,
+        combined_query: combinedQuery,
+        browse_filter: browseFilter,
+        category_ids: categoryIds,
+      });
+      currentWatches = [];
+      currentTerms = [];
+    };
+
+    for (const w of mpWatches) {
+      const watchTerms = collectWatchKeywordTerms(w.query, w.enable_typo_search, w.aliases, 10);
+      const candidateTerms = [...currentTerms, ...watchTerms];
+      const candidateQuery = formatCombinedOrTerms(candidateTerms);
+      const uniqueCount = new Set(candidateTerms.map((t) => t.toLowerCase())).size;
+
+      if (
+        currentWatches.length > 0 &&
+        (uniqueCount > maxTermsPerBatch || candidateQuery.length > maxQueryLength)
+      ) {
+        flush();
+      }
+      currentWatches.push(w);
+      currentTerms.push(...watchTerms);
+    }
+    flush();
+  }
+
+  return chunks;
+}
+
 export function deduplicateListings(items: PreviewItem[]): PreviewItem[] {
   const seen = new Set<string>();
   const out: PreviewItem[] = [];
@@ -429,6 +808,10 @@ export function deduplicateListings(items: PreviewItem[]): PreviewItem[] {
   return out;
 }
 
+/**
+ * Option 1 merges Normal + Typo/Alias into 1 single Browse API call per watch.
+ * Keyword-less Aspect search remains 1 separate call when configured.
+ */
 export function countWatchSubqueries(
   watch: Pick<
     WatchConfig,
@@ -436,21 +819,184 @@ export function countWatchSubqueries(
   >
 ): number {
   let calls = 0;
-  if (watch.query.trim()) calls += 1;
-  if (buildTypoAliasQuery(watch.query, watch.enable_typo_search, watch.aliases)) calls += 1;
-  if (formatAspectFilter(watch.category_ids, watch.aspect_filter)) calls += 1;
+  if (buildMergedKeywordQuery(watch.query, watch.enable_typo_search, watch.aliases)) {
+    calls += 1;
+  }
+  if (formatAspectFilter(watch.category_ids, watch.aspect_filter)) {
+    calls += 1;
+  }
   return calls;
+}
+
+export function parseTimeToMinutes(hhmm: string): number | null {
+  const trimmed = (hhmm || '').trim();
+  if (trimmed === '24:00') return 1440;
+  const match = /^(\d{2}):(\d{2})$/.exec(trimmed);
+  if (!match) return null;
+  const h = Number(match[1]);
+  const m = Number(match[2]);
+  if (h < 0 || h > 23 || m < 0 || m > 59) return null;
+  return h * 60 + m;
+}
+
+export function profileDurationMinutes(
+  profile: Pick<PollScheduleProfile, 'start_time' | 'end_time'>
+): number {
+  const start = parseTimeToMinutes(profile.start_time);
+  const end = parseTimeToMinutes(profile.end_time);
+  if (start === null || end === null) return 1440;
+  if (start === 0 && end === 1440) return 1440;
+  if (start === end) return 1440;
+  if (end > start) return end - start;
+  return 1440 - start + end;
+}
+
+export function profileMatchesMinute(
+  profile: Pick<PollScheduleProfile, 'start_time' | 'end_time' | 'enabled'>,
+  minuteOfDay: number
+): boolean {
+  if (!profile.enabled) return false;
+  const start = parseTimeToMinutes(profile.start_time);
+  const end = parseTimeToMinutes(profile.end_time);
+  if (start === null || end === null) return false;
+  if (start === 0 && end === 1440) return true;
+  if (start === end) return true;
+  if (end > start) {
+    return minuteOfDay >= start && minuteOfDay < end;
+  }
+  // Overnight wrap (e.g. 23:00 -> 07:00)
+  return minuteOfDay >= start || minuteOfDay < end;
+}
+
+export interface ActiveScheduleResolution {
+  intervalSeconds: number;
+  profileName: string;
+  minuteOfDay: number;
+}
+
+/**
+ * Resolve which schedule profile applies at a given minute of day (0..1439).
+ * Most-specific (shortest duration) enabled matching profile wins so users can
+ * keep a 24h "All Day (Default)" base window and layer shorter Quiet/Peak windows on top.
+ */
+export function resolveScheduleAtMinute(
+  profiles: PollScheduleProfile[],
+  minuteOfDay: number,
+  fallbackSeconds = 60
+): ActiveScheduleResolution {
+  const normalizedMinute = ((Math.floor(minuteOfDay) % 1440) + 1440) % 1440;
+  const matching = profiles
+    .map((p, index) => ({ profile: p, index }))
+    .filter(({ profile }) => profileMatchesMinute(profile, normalizedMinute));
+
+  if (matching.length === 0) {
+    return {
+      intervalSeconds: Math.max(5, Math.round(fallbackSeconds)),
+      profileName: 'Fallback',
+      minuteOfDay: normalizedMinute,
+    };
+  }
+
+  matching.sort((a, b) => {
+    const durDiff = profileDurationMinutes(a.profile) - profileDurationMinutes(b.profile);
+    if (durDiff !== 0) return durDiff;
+    return b.index - a.index;
+  });
+
+  const winner = matching[0].profile;
+  return {
+    intervalSeconds: Math.max(5, Math.round(winner.poll_interval_seconds)),
+    profileName: winner.name || 'Schedule',
+    minuteOfDay: normalizedMinute,
+  };
+}
+
+export function getMinuteOfDayInTimezone(timezone: string, date: Date = new Date()): number {
+  const tz = (timezone || 'UTC').trim() || 'UTC';
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: tz,
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(date);
+    const hourPart = parts.find((p) => p.type === 'hour')?.value ?? '0';
+    const minutePart = parts.find((p) => p.type === 'minute')?.value ?? '0';
+    const h = Number(hourPart) % 24;
+    const m = Number(minutePart) % 60;
+    if (Number.isFinite(h) && Number.isFinite(m)) {
+      return h * 60 + m;
+    }
+  } catch {
+    // Fallback to UTC if timezone string is unrecognized
+  }
+  return date.getUTCHours() * 60 + date.getUTCMinutes();
+}
+
+export function resolveCurrentSchedule(
+  profiles: PollScheduleProfile[],
+  timezone = 'UTC',
+  date: Date = new Date(),
+  fallbackSeconds = 60
+): ActiveScheduleResolution {
+  const minute = getMinuteOfDayInTimezone(timezone, date);
+  return resolveScheduleAtMinute(profiles, minute, fallbackSeconds);
+}
+
+export function computeScheduledPollsPerDay(
+  profiles: PollScheduleProfile[] | undefined,
+  fallbackIntervalSeconds: number
+): number {
+  if (!profiles || profiles.length === 0) {
+    return 86400 / Math.max(5, Math.floor(fallbackIntervalSeconds));
+  }
+  // Evaluate each 5-minute slot across the 24h day (288 slots * 300s = 86400s)
+  let totalPolls = 0;
+  for (let slot = 0; slot < 288; slot++) {
+    const minute = slot * 5;
+    const resolved = resolveScheduleAtMinute(profiles, minute, fallbackIntervalSeconds);
+    totalPolls += 300 / Math.max(5, resolved.intervalSeconds);
+  }
+  return totalPolls;
+}
+
+export interface DailyCallEstimateOptions {
+  batchSameMarketplace?: boolean;
+  aspectPollEveryNCycles?: number;
+  scheduleProfiles?: PollScheduleProfile[];
 }
 
 export function estimateDailyApiCalls(
   watches: WatchConfig[],
-  pollIntervalSeconds: number
+  pollIntervalSeconds: number,
+  options: DailyCallEstimateOptions = {}
 ): number {
-  const interval = Math.max(1, Math.floor(pollIntervalSeconds));
-  const pollsPerDay = 86400 / interval;
-  const callsPerCycle = watches
-    .filter((w) => w.enabled)
-    .reduce((acc, w) => acc + countWatchSubqueries(w), 0);
+  const enabledWatches = watches.filter((w) => w.enabled);
+  if (enabledWatches.length === 0) return 0;
+
+  const pollsPerDay = computeScheduledPollsPerDay(
+    options.scheduleProfiles,
+    pollIntervalSeconds
+  );
+  const aspectDivisor = Math.max(1, Math.round(options.aspectPollEveryNCycles ?? 1));
+
+  let keywordCallsPerCycle = 0;
+  if (options.batchSameMarketplace) {
+    const keywordWatches = enabledWatches.filter((w) =>
+      Boolean(buildMergedKeywordQuery(w.query, w.enable_typo_search, w.aliases))
+    );
+    keywordCallsPerCycle = buildMarketplaceBatchChunks(keywordWatches).length;
+  } else {
+    keywordCallsPerCycle = enabledWatches.filter((w) =>
+      Boolean(buildMergedKeywordQuery(w.query, w.enable_typo_search, w.aliases))
+    ).length;
+  }
+
+  const aspectWatchesCount = enabledWatches.filter((w) =>
+    Boolean(formatAspectFilter(w.category_ids, w.aspect_filter))
+  ).length;
+
+  const callsPerCycle = keywordCallsPerCycle + aspectWatchesCount / aspectDivisor;
   return Math.round(callsPerCycle * pollsPerDay);
 }
 

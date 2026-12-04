@@ -13,6 +13,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -198,6 +199,67 @@ def build_typo_alias_query(
     return "(" + ",".join(formatted) + ")"
 
 
+def collect_watch_keyword_terms(
+    query: str,
+    enable_typo_search: bool,
+    aliases: str | None = None,
+    max_terms: int = 18,
+) -> list[str]:
+    """Collect deduplicated primary query + typo variants + custom aliases."""
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def push(term: str) -> None:
+        c = _normalize_whitespace(term)
+        key = c.lower()
+        if c and key not in seen:
+            seen.add(key)
+            terms.append(c)
+
+    cleaned_query = _normalize_whitespace(query)
+    if cleaned_query:
+        push(cleaned_query)
+
+    if enable_typo_search and cleaned_query:
+        for variant in generate_typo_variants(cleaned_query):
+            push(variant)
+
+    if aliases:
+        for raw_alias in aliases.split(","):
+            push(raw_alias)
+
+    return terms[:max_terms]
+
+
+def format_combined_or_terms(terms: list[str]) -> str:
+    seen: set[str] = set()
+    formatted: list[str] = []
+    for raw in terms:
+        clean = _normalize_whitespace(raw)
+        key = clean.lower()
+        if not clean or key in seen:
+            continue
+        seen.add(key)
+        formatted.append(_format_ebay_or_term(clean))
+    if not formatted:
+        return ""
+    if len(formatted) == 1:
+        return formatted[0]
+    return "(" + ",".join(formatted) + ")"
+
+
+def build_merged_keyword_query(
+    query: str,
+    enable_typo_search: bool,
+    aliases: str | None = None,
+) -> str | None:
+    """Option 1: Merge Normal + Typo/Alias into 1 single eBay Browse API OR-query."""
+    terms = collect_watch_keyword_terms(query, enable_typo_search, aliases, max_terms=18)
+    if not terms:
+        return None
+    return format_combined_or_terms(terms)
+
+
 def parse_csv_terms(raw: str | None) -> list[str]:
     if not raw:
         return []
@@ -251,6 +313,231 @@ def filter_items_by_title_relevance(
         else:
             dropped += 1
     return kept, dropped
+
+
+def classify_and_filter_keyword_items(
+    items: list[dict[str, Any]],
+    query: str,
+    enable_typo_search: bool,
+    aliases: str | None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Option 1 classifier: label merged query items as Normal vs Typo/Alias, drop spam."""
+    cleaned_query = _normalize_whitespace(query)
+    normal_candidates: list[str] = [cleaned_query] if cleaned_query else []
+
+    typo_candidates: list[str] = []
+    if enable_typo_search and cleaned_query:
+        typo_candidates.extend(generate_typo_variants(cleaned_query))
+    typo_candidates.extend(parse_csv_terms(aliases))
+
+    if cleaned_query and not typo_candidates:
+        joined = re.sub(r"\s+", "", cleaned_query)
+        if joined.lower() != cleaned_query.lower():
+            normal_candidates.append(joined)
+
+    if not normal_candidates and not typo_candidates:
+        return items, 0
+
+    kept: list[dict[str, Any]] = []
+    dropped = 0
+    for item in items:
+        title = item.get("title") or ""
+        if any(_title_matches_phrase(title, phrase) for phrase in normal_candidates):
+            kept.append({**item, "match_source": "Normal"})
+        elif any(_title_matches_phrase(title, phrase) for phrase in typo_candidates):
+            kept.append({**item, "match_source": "Typo/Alias"})
+        else:
+            dropped += 1
+    return kept, dropped
+
+
+def filter_items_for_watch_locally(
+    items: list[dict[str, Any]],
+    watch: dict[str, Any],
+) -> tuple[list[dict[str, Any]], int]:
+    """Option 2 local filter: apply exact watch price/options/condition/category/exclude rules."""
+    allowed_options = [opt.upper() for opt in parse_csv_terms(watch.get("buying_options"))]
+    allowed_conditions = {
+        c for c in parse_csv_terms(watch.get("condition_ids")) if c.isdigit()
+    }
+    allowed_categories = {
+        c for c in parse_csv_terms(watch.get("category_ids")) if c.isdigit()
+    }
+    min_price = watch.get("min_price")
+    max_price = watch.get("max_price")
+
+    title_matched, _ = classify_and_filter_keyword_items(
+        items,
+        watch.get("query") or "",
+        bool(watch.get("enable_typo_search")),
+        watch.get("aliases"),
+    )
+
+    spec_matched: list[dict[str, Any]] = []
+    for item in title_matched:
+        raw_price = item.get("price")
+        parsed_price: float | None = None
+        if raw_price not in (None, ""):
+            try:
+                parsed_price = float(raw_price)
+            except (TypeError, ValueError):
+                parsed_price = None
+
+        if min_price is not None and (parsed_price is None or parsed_price < float(min_price)):
+            continue
+        if max_price is not None and (parsed_price is None or parsed_price > float(max_price)):
+            continue
+        item_opts = [str(o).upper() for o in (item.get("buyingOptions") or [])]
+        if allowed_options and item_opts:
+            if not any(req in item_opts for req in allowed_options):
+                continue
+        item_cond_id = str(item.get("conditionId") or "").strip()
+        if allowed_conditions and item_cond_id and item_cond_id not in allowed_conditions:
+            continue
+        item_cat_ids = [str(c) for c in (item.get("categoryIds") or []) if str(c).strip()]
+        if allowed_categories and item_cat_ids:
+            if not any(cid in allowed_categories for cid in item_cat_ids):
+                continue
+        spec_matched.append(item)
+
+    filtered, exclude_dropped = apply_exclude_filter(
+        spec_matched, watch.get("exclude_keywords")
+    )
+    deduped: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item in filtered:
+        iid = item.get("itemId")
+        if not iid or iid in seen_ids:
+            continue
+        seen_ids.add(iid)
+        deduped.append(item)
+    return deduped, exclude_dropped
+
+
+def build_marketplace_batch_chunks(
+    watches: list[dict[str, Any]],
+    max_terms_per_batch: int = 20,
+    max_query_length: int = 320,
+) -> list[dict[str, Any]]:
+    """Option 2 planner: group keyword watches per marketplace into combined 1-call chunks."""
+    by_mp: dict[str, list[dict[str, Any]]] = {}
+    for w in watches:
+        terms = collect_watch_keyword_terms(
+            w.get("query") or "",
+            bool(w.get("enable_typo_search")),
+            w.get("aliases"),
+            max_terms=12,
+        )
+        if not terms:
+            continue
+        mp_id = w.get("marketplace_id") or "EBAY_GB"
+        by_mp.setdefault(mp_id, []).append(w)
+
+    chunks: list[dict[str, Any]] = []
+    for mp_id, mp_watches in by_mp.items():
+        current_watches: list[dict[str, Any]] = []
+        current_terms: list[str] = []
+
+        def flush() -> None:
+            nonlocal current_watches, current_terms
+            if not current_watches:
+                return
+            combined_query = format_combined_or_terms(current_terms)
+            all_min = all(w.get("min_price") is not None for w in current_watches)
+            all_max = all(w.get("max_price") is not None for w in current_watches)
+            min_price = (
+                min(float(w["min_price"]) for w in current_watches) if all_min else None
+            )
+            max_price = (
+                max(float(w["max_price"]) for w in current_watches) if all_max else None
+            )
+
+            all_opts = all(bool(parse_csv_terms(w.get("buying_options"))) for w in current_watches)
+            buying_options = (
+                ",".join(
+                    dict.fromkeys(
+                        o.upper()
+                        for w in current_watches
+                        for o in parse_csv_terms(w.get("buying_options"))
+                    )
+                )
+                if all_opts
+                else ""
+            )
+
+            all_conds = all(
+                any(c.isdigit() for c in parse_csv_terms(w.get("condition_ids")))
+                for w in current_watches
+            )
+            condition_ids = (
+                ",".join(
+                    dict.fromkeys(
+                        c
+                        for w in current_watches
+                        for c in parse_csv_terms(w.get("condition_ids"))
+                        if c.isdigit()
+                    )
+                )
+                if all_conds
+                else ""
+            )
+
+            all_cats = all(
+                any(c.isdigit() for c in parse_csv_terms(w.get("category_ids")))
+                for w in current_watches
+            )
+            category_ids = (
+                ",".join(
+                    dict.fromkeys(
+                        c
+                        for w in current_watches
+                        for c in parse_csv_terms(w.get("category_ids"))
+                        if c.isdigit()
+                    )
+                )
+                if all_cats
+                else ""
+            )
+
+            browse_filter = build_browse_filter(
+                marketplace_id=mp_id,
+                min_price=min_price,
+                max_price=max_price,
+                buying_options=buying_options,
+                condition_ids=condition_ids,
+            )
+            chunks.append(
+                {
+                    "marketplace_id": mp_id,
+                    "watches": current_watches,
+                    "combined_query": combined_query,
+                    "browse_filter": browse_filter or "",
+                    "category_ids": category_ids,
+                }
+            )
+            current_watches = []
+            current_terms = []
+
+        for w in mp_watches:
+            watch_terms = collect_watch_keyword_terms(
+                w.get("query") or "",
+                bool(w.get("enable_typo_search")),
+                w.get("aliases"),
+                max_terms=10,
+            )
+            candidate_terms = current_terms + watch_terms
+            candidate_query = format_combined_or_terms(candidate_terms)
+            unique_count = len({t.lower() for t in candidate_terms})
+            if current_watches and (
+                unique_count > max_terms_per_batch
+                or len(candidate_query) > max_query_length
+            ):
+                flush()
+            current_watches.append(w)
+            current_terms.extend(watch_terms)
+        flush()
+
+    return chunks
 
 
 def apply_exclude_filter(
@@ -323,11 +610,9 @@ def format_aspect_filter(category_ids: str | None, aspect_filter: str | None) ->
 
 
 def count_watch_subqueries(watch: dict[str, Any]) -> int:
-    """Return how many Browse API calls one poll cycle makes for this watch."""
+    """Return how many Browse API calls one poll cycle makes (Option 1 merges Normal+Typo)."""
     calls = 0
-    if (watch.get("query") or "").strip():
-        calls += 1
-    if build_typo_alias_query(
+    if build_merged_keyword_query(
         watch.get("query") or "",
         bool(watch.get("enable_typo_search")),
         watch.get("aliases"),
@@ -338,16 +623,138 @@ def count_watch_subqueries(watch: dict[str, Any]) -> int:
     return calls
 
 
+def parse_time_to_minutes(hhmm: str | None) -> int | None:
+    cleaned = (hhmm or "").strip()
+    if cleaned == "24:00":
+        return 1440
+    m = re.match(r"^(\d{2}):(\d{2})$", cleaned)
+    if not m:
+        return None
+    hour = int(m.group(1))
+    minute = int(m.group(2))
+    if hour < 0 or hour > 23 or minute < 0 or minute > 59:
+        return None
+    return hour * 60 + minute
+
+
+def profile_duration_minutes(profile: dict[str, Any]) -> int:
+    start = parse_time_to_minutes(profile.get("start_time"))
+    end = parse_time_to_minutes(profile.get("end_time"))
+    if start is None or end is None:
+        return 1440
+    if (start == 0 and end == 1440) or start == end:
+        return 1440
+    if end > start:
+        return end - start
+    return 1440 - start + end
+
+
+def profile_matches_minute(profile: dict[str, Any], minute_of_day: int) -> bool:
+    if not profile.get("enabled", True):
+        return False
+    start = parse_time_to_minutes(profile.get("start_time"))
+    end = parse_time_to_minutes(profile.get("end_time"))
+    if start is None or end is None:
+        return False
+    if (start == 0 and end == 1440) or start == end:
+        return True
+    if end > start:
+        return start <= minute_of_day < end
+    return minute_of_day >= start or minute_of_day < end
+
+
+def resolve_schedule_at_minute(
+    profiles: list[dict[str, Any]],
+    minute_of_day: int,
+    fallback_seconds: int = 60,
+) -> dict[str, Any]:
+    norm_min = int(minute_of_day) % 1440
+    matching = [
+        (idx, p) for idx, p in enumerate(profiles) if profile_matches_minute(p, norm_min)
+    ]
+    if not matching:
+        return {
+            "interval_seconds": max(5, int(fallback_seconds)),
+            "profile_name": "Fallback",
+            "minute_of_day": norm_min,
+        }
+    matching.sort(key=lambda pair: (profile_duration_minutes(pair[1]), -pair[0]))
+    winner = matching[0][1]
+    return {
+        "interval_seconds": max(5, int(winner.get("poll_interval_seconds") or fallback_seconds)),
+        "profile_name": str(winner.get("name") or "Schedule"),
+        "minute_of_day": norm_min,
+    }
+
+
+def resolve_current_schedule(
+    profiles: list[dict[str, Any]],
+    timezone_name: str = "UTC",
+    now_utc: datetime | None = None,
+    fallback_seconds: int = 60,
+) -> dict[str, Any]:
+    ref = now_utc or datetime.now(timezone.utc)
+    try:
+        tz = ZoneInfo((timezone_name or "UTC").strip() or "UTC")
+        local_dt = ref.astimezone(tz)
+    except Exception:
+        local_dt = ref.astimezone(timezone.utc)
+    minute_of_day = local_dt.hour * 60 + local_dt.minute
+    return resolve_schedule_at_minute(profiles, minute_of_day, fallback_seconds=fallback_seconds)
+
+
+def compute_scheduled_polls_per_day(
+    profiles: list[dict[str, Any]] | None,
+    fallback_interval_seconds: int,
+) -> float:
+    if not profiles:
+        return 86400.0 / max(5, int(fallback_interval_seconds))
+    total_polls = 0.0
+    for slot in range(288):
+        resolved = resolve_schedule_at_minute(
+            profiles, slot * 5, fallback_seconds=fallback_interval_seconds
+        )
+        total_polls += 300.0 / max(5, int(resolved["interval_seconds"]))
+    return total_polls
+
+
 def estimate_daily_api_calls(
     watches: list[dict[str, Any]],
     poll_interval_seconds: int,
+    batch_same_marketplace: bool = False,
+    aspect_poll_every_n_cycles: int = 1,
+    schedule_profiles: list[dict[str, Any]] | None = None,
 ) -> int:
-    """Estimate daily Browse API calls across all enabled watches."""
-    interval = max(1, int(poll_interval_seconds))
-    polls_per_day = 86400 / interval
-    calls_per_cycle = sum(
-        count_watch_subqueries(w) for w in watches if w.get("enabled", True)
+    """Estimate daily Browse API calls across schedule profiles, Option 1/2/3."""
+    enabled_watches = [w for w in watches if w.get("enabled", True)]
+    if not enabled_watches:
+        return 0
+
+    polls_per_day = compute_scheduled_polls_per_day(
+        schedule_profiles, poll_interval_seconds
     )
+    aspect_divisor = max(1, int(aspect_poll_every_n_cycles))
+
+    keyword_watches = [
+        w
+        for w in enabled_watches
+        if build_merged_keyword_query(
+            w.get("query") or "",
+            bool(w.get("enable_typo_search")),
+            w.get("aliases"),
+        )
+    ]
+    if batch_same_marketplace:
+        keyword_calls = len(build_marketplace_batch_chunks(keyword_watches))
+    else:
+        keyword_calls = len(keyword_watches)
+
+    aspect_watches = sum(
+        1
+        for w in enabled_watches
+        if format_aspect_filter(w.get("category_ids"), w.get("aspect_filter"))
+    )
+    calls_per_cycle = keyword_calls + (aspect_watches / aspect_divisor)
     return int(round(calls_per_cycle * polls_per_day))
 
 
@@ -373,6 +780,13 @@ def normalize_item(raw: dict[str, Any], match_source: str) -> dict[str, Any]:
     if thumbnail.startswith("http://i.ebayimg.com/"):
         thumbnail = "https://" + thumbnail[len("http://"):]
 
+    raw_cats = raw.get("categories") or []
+    category_ids = [
+        str(c.get("categoryId")).strip()
+        for c in raw_cats
+        if isinstance(c, dict) and c.get("categoryId")
+    ]
+
     return {
         "itemId": str(raw.get("itemId") or ""),
         "title": str(raw.get("title") or "Untitled Listing"),
@@ -381,6 +795,8 @@ def normalize_item(raw: dict[str, Any], match_source: str) -> dict[str, Any]:
         "buyingOptions": list(raw.get("buyingOptions") or []),
         "bidCount": raw.get("bidCount"),
         "condition": str(raw.get("condition") or ""),
+        "conditionId": str(raw.get("conditionId") or ""),
+        "categoryIds": category_ids,
         "thumbnail": thumbnail,
         "itemWebUrl": str(raw.get("itemWebUrl") or ""),
         "itemCreationDate": str(raw.get("itemCreationDate") or raw.get("itemOriginDate") or ""),
@@ -678,8 +1094,10 @@ class EbayBrowseClient:
         self,
         watch: dict[str, Any],
         limit: int = 20,
+        include_keyword: bool = True,
+        include_aspect: bool = True,
     ) -> dict[str, Any]:
-        """Run Normal, Typo/Alias, and Keyword-less Aspect searches, exclude & dedupe."""
+        """Run Option 1 merged Normal+Typo/Alias (1 API call) & optional Aspect search."""
         marketplace_id = watch.get("marketplace_id") or "EBAY_GB"
         query = (watch.get("query") or "").strip()
         category_ids = (watch.get("category_ids") or "").strip()
@@ -696,8 +1114,14 @@ class EbayBrowseClient:
             condition_ids=watch.get("condition_ids"),
         )
 
-        requested_limit = max(1, min(50, int(limit)))
-        raw_fetch_limit = min(50, max(requested_limit, requested_limit * 3))
+        requested_limit = max(1, min(200, int(limit)))
+        generated_typo_query = build_typo_alias_query(query, enable_typo, aliases)
+        merged_keyword_query = build_merged_keyword_query(query, enable_typo, aliases)
+        has_merged_multi = bool(query and generated_typo_query)
+        raw_fetch_limit = min(
+            100 if has_merged_multi else 60,
+            max(requested_limit, requested_limit * (4 if has_merged_multi else 3)),
+        )
 
         base_params: dict[str, Any] = {
             "sort": "newlyListed",
@@ -712,34 +1136,46 @@ class EbayBrowseClient:
         if browse_filter:
             base_params["filter"] = browse_filter
 
-        generated_typo_query = build_typo_alias_query(query, enable_typo, aliases)
         formatted_aspect = format_aspect_filter(category_ids, aspect_filter_raw)
-
-        subqueries: list[tuple[str, dict[str, Any]]] = []
-        if query:
-            subqueries.append(("Normal", {**base_params, "q": query}))
-        if generated_typo_query:
-            subqueries.append(("Typo/Alias", {**base_params, "q": generated_typo_query}))
-        if formatted_aspect:
-            aspect_params = {**base_params, "aspect_filter": formatted_aspect}
-            aspect_params.pop("q", None)
-            subqueries.append(("Hidden/Aspect", aspect_params))
 
         combined_raw: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         total_excluded = 0
         executed_strategies: list[str] = []
+        api_calls_used = 0
 
-        for source_label, params in subqueries:
-            executed_strategies.append(source_label)
-            raw_items = await self._browse_search_request(marketplace_id, params)
-            normalized = [normalize_item(item, source_label) for item in raw_items]
-            relevant, irrelevant_dropped = filter_items_by_title_relevance(
-                normalized, source_label, query, enable_typo, aliases
+        if include_keyword and merged_keyword_query:
+            if query:
+                executed_strategies.append("Normal")
+            if generated_typo_query:
+                executed_strategies.append("Typo/Alias")
+            api_calls_used += 1
+            raw_items = await self._browse_search_request(
+                marketplace_id, {**base_params, "q": merged_keyword_query}
+            )
+            default_source = "Normal" if query else "Typo/Alias"
+            normalized = [normalize_item(item, default_source) for item in raw_items]
+            relevant, irrelevant_dropped = classify_and_filter_keyword_items(
+                normalized, query, enable_typo, aliases
             )
             filtered, exclude_dropped = apply_exclude_filter(relevant, exclude_keywords)
             total_excluded += irrelevant_dropped + exclude_dropped
+            for item in filtered:
+                item_id = item["itemId"]
+                if not item_id or item_id in seen_ids:
+                    continue
+                seen_ids.add(item_id)
+                combined_raw.append(item)
 
+        if include_aspect and formatted_aspect:
+            executed_strategies.append("Hidden/Aspect")
+            api_calls_used += 1
+            aspect_params = {**base_params, "aspect_filter": formatted_aspect}
+            aspect_params.pop("q", None)
+            raw_items = await self._browse_search_request(marketplace_id, aspect_params)
+            normalized = [normalize_item(item, "Hidden/Aspect") for item in raw_items]
+            filtered, exclude_dropped = apply_exclude_filter(normalized, exclude_keywords)
+            total_excluded += exclude_dropped
             for item in filtered:
                 item_id = item["itemId"]
                 if not item_id or item_id in seen_ids:
@@ -749,12 +1185,31 @@ class EbayBrowseClient:
 
         return {
             "items": combined_raw[:requested_limit],
-            "generated_typo_query": generated_typo_query or "",
+            "generated_typo_query": (
+                (merged_keyword_query or "")
+                if has_merged_multi
+                else (generated_typo_query or "")
+            ),
             "formatted_aspect_filter": formatted_aspect or "",
             "browse_filter": browse_filter or "",
             "strategies_executed": executed_strategies,
             "excluded_count": total_excluded,
+            "api_calls_used": api_calls_used,
         }
+
+    async def search_marketplace_batch(self, chunk: dict[str, Any]) -> list[dict[str, Any]]:
+        """Option 2: Execute 1 single-page (limit=200) Browse API call for a batched chunk."""
+        params: dict[str, Any] = {
+            "sort": "newlyListed",
+            "limit": 200,
+            "q": chunk["combined_query"],
+        }
+        if chunk.get("category_ids"):
+            params["category_ids"] = chunk["category_ids"]
+        if chunk.get("browse_filter"):
+            params["filter"] = chunk["browse_filter"]
+        raw_items = await self._browse_search_request(chunk["marketplace_id"], params)
+        return [normalize_item(item, "Normal") for item in raw_items]
 
     async def _fetch_rate_limit_payload(self, filtered: bool) -> Any:
         for attempt in (1, 2):

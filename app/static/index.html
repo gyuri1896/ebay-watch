@@ -95,18 +95,24 @@
           </svg>
         </span>
       </a>
-      <div class="flex items-center gap-4 text-xs text-slate-400">
-        <span id="headerPollInterval" class="font-mono tabular-nums">Interval: 20s</span>
-      </div>
+      <nav aria-label="Primary navigation" class="flex items-center gap-5 text-xs sm:text-sm font-medium">
+        <button id="navMonitorBtn" type="button" class="py-4 border-b-2 border-sky-500 text-white transition-colors whitespace-nowrap">Monitor</button>
+        <button id="navSettingsBtn" type="button" class="py-4 border-b-2 border-transparent text-slate-400 hover:text-slate-100 transition-colors whitespace-nowrap">Settings</button>
+      </nav>
     </div>
   </header>
 
   <!-- Top Status Bar -->
   <section aria-label="Poller status metrics" class="border-b border-slate-800 bg-[#111827]">
     <div class="max-w-[1400px] mx-auto px-4 sm:px-6 py-3 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4 text-xs">
-      <div class="flex flex-col gap-0.5">
+      <div class="flex flex-col gap-0.5 min-w-0">
         <span class="text-slate-400">Poller Health</span>
-        <span id="statusHealth" class="font-semibold text-emerald-400">Connecting...</span>
+        <div class="flex items-center gap-2 font-semibold min-w-0">
+          <span id="statusHealth" class="text-emerald-400 shrink-0">Connecting...</span>
+          <span aria-hidden="true" class="text-slate-600 shrink-0">·</span>
+          <span id="statusPollInterval" class="font-mono tabular-nums text-slate-300 font-normal shrink-0">every 60s</span>
+        </div>
+        <span id="statusActiveProfile" class="text-[10px] font-mono text-slate-500 truncate"></span>
       </div>
       <div class="flex flex-col gap-0.5">
         <span class="text-slate-400">Active Watches</span>
@@ -141,6 +147,7 @@
       <div class="flex flex-col gap-0.5">
         <span class="text-slate-400">Est. Daily API Calls</span>
         <span id="statusEstDaily" class="font-mono tabular-nums font-semibold text-slate-100">0 / day</span>
+        <span id="statusBatchMeta" class="hidden text-[10px] font-mono text-sky-400/90">Region batching ON</span>
       </div>
     </div>
   </section>
@@ -149,7 +156,8 @@
   <div id="toastContainer" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm"></div>
 
   <!-- Main Workspace -->
-  <main class="max-w-[1400px] mx-auto px-4 sm:px-6 py-6 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+  <main class="max-w-[1400px] mx-auto px-4 sm:px-6 py-6">
+    <div id="monitorView" class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
     <!-- Left Column: Watch Builder & Live Preview -->
     <div class="lg:col-span-7 flex flex-col gap-6">
       <section class="bg-[#111827] border border-slate-800 rounded-xl p-5 sm:p-6">
@@ -447,6 +455,105 @@
         </div>
       </section>
     </div>
+    </div>
+
+    <!-- Settings View -->
+    <form id="settingsView" class="hidden space-y-6" novalidate>
+      <section class="bg-[#111827] border border-slate-800 rounded-xl p-5 sm:p-6">
+        <div class="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h1 class="text-lg font-semibold text-white tracking-tight">Poller Settings &amp; Schedule</h1>
+            <p class="text-xs text-slate-400 mt-1">Stored in SQLite. Saving updates the live poller immediately without restarting Docker.</p>
+          </div>
+          <button id="saveSettingsBtn" type="submit" class="px-4 py-2 text-sm font-semibold rounded-lg bg-sky-600 hover:bg-sky-500 text-white transition-colors whitespace-nowrap">
+            Save Settings
+          </button>
+        </div>
+
+        <div class="mt-5 grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-slate-800">
+          <div class="p-3.5 rounded-lg bg-[#0B0F17] border border-slate-800">
+            <span class="text-[11px] text-slate-400 block">Active Schedule Now</span>
+            <div id="settingsActiveInterval" class="mt-1 font-mono tabular-nums text-base font-semibold text-white">every 60s (1m)</div>
+            <span id="settingsActiveProfile" class="text-xs text-sky-400 truncate block mt-0.5">All Day (Default)</span>
+          </div>
+          <div class="p-3.5 rounded-lg bg-[#0B0F17] border border-slate-800">
+            <span class="text-[11px] text-slate-400 block">Projected Daily Browse Calls</span>
+            <div id="settingsProjectedDaily" class="mt-1 font-mono tabular-nums text-base font-semibold text-emerald-400">0 / 5,000</div>
+            <div class="mt-2 h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
+              <div id="settingsProjectedBar" class="h-full bg-emerald-500 transition-all duration-200" style="width: 0%"></div>
+            </div>
+          </div>
+          <div class="p-3.5 rounded-lg bg-[#0B0F17] border border-slate-800 text-xs text-slate-300 space-y-0.5">
+            <span class="text-[11px] text-slate-400 block mb-1">Active API Optimizations</span>
+            <div><span class="text-emerald-400 font-medium">Option 1:</span> Normal + Typo/Alias merged (1 call)</div>
+            <div id="settingsOpt2Summary"><span class="text-slate-400 font-medium">Option 2:</span> Marketplace batching OFF</div>
+            <div id="settingsOpt3Summary"><span class="text-amber-300 font-medium">Option 3:</span> Aspect sub-query every 3 cycles</div>
+          </div>
+        </div>
+        <p id="settingsError" class="hidden mt-3 text-xs font-medium text-rose-400"></p>
+      </section>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <section class="lg:col-span-5 bg-[#111827] border border-slate-800 rounded-xl p-5 sm:p-6 space-y-5">
+          <div class="pb-3 border-b border-slate-800">
+            <h2 class="text-base font-semibold text-white">API Quota Optimizations</h2>
+            <p class="text-xs text-slate-400 mt-0.5">Cut daily Browse API calls while preserving fast new-listing detection.</p>
+          </div>
+
+          <div class="p-4 rounded-lg bg-[#0B0F17] border border-slate-800 space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-sm font-medium text-white">Merged Normal + Typo/Alias Query</span>
+              <span class="text-[11px] font-mono font-semibold text-emerald-400">ALWAYS ON</span>
+            </div>
+            <p class="text-xs text-slate-400 leading-relaxed">Combines primary query, auto-typos, and aliases into 1 single Browse API OR-query (<code class="font-mono text-slate-300">limit=100</code>) and tags Normal vs Typo/Alias locally.</p>
+          </div>
+
+          <div class="p-4 rounded-lg bg-[#0B0F17] border border-slate-800 space-y-2">
+            <label for="settingBatchMarketplace" class="flex items-start justify-between gap-3 cursor-pointer">
+              <div>
+                <span class="text-sm font-medium text-white block">Bundle Watches by eBay Region (Optional)</span>
+                <span class="text-xs text-slate-400 block mt-0.5 leading-relaxed">Combines seeded keyword watches sharing a marketplace into 1 single-page <code class="font-mono text-slate-300">limit=200</code> call (zero pagination), enforcing each watch's exact price, condition, buying options, category, and excludes locally.</span>
+              </div>
+              <input id="settingBatchMarketplace" type="checkbox" class="mt-1 w-4 h-4 rounded border-slate-600 bg-[#0B0F17] accent-sky-500 shrink-0" />
+            </label>
+          </div>
+
+          <div class="p-4 rounded-lg bg-[#0B0F17] border border-slate-800 space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <label for="settingAspectCycles" class="text-sm font-medium text-white">Aspect Sub-Query Frequency</label>
+              <span id="settingAspectCyclesLabel" class="font-mono tabular-nums text-xs font-semibold text-amber-300">Every 3 cycles</span>
+            </div>
+            <input id="settingAspectCycles" type="range" min="1" max="10" step="1" value="3" class="w-full accent-amber-400 cursor-pointer" />
+            <div class="flex justify-between text-[10px] font-mono text-slate-500">
+              <span>1× (every poll)</span><span>3× (recommended)</span><span>5×</span><span>10×</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="lg:col-span-7 bg-[#111827] border border-slate-800 rounded-xl p-5 sm:p-6 space-y-5">
+          <div class="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-slate-800">
+            <div>
+              <h2 class="text-base font-semibold text-white">Polling Frequency Schedule</h2>
+              <p class="text-xs text-slate-400 mt-0.5">Shorter time windows automatically override wider ones (overnight windows like 23:00–07:00 supported).</p>
+            </div>
+            <div class="flex items-center gap-2">
+              <select id="scheduleTimezone" aria-label="Schedule Timezone" class="px-2.5 py-1.5 text-xs font-mono bg-[#0B0F17] border border-slate-700 rounded-lg text-slate-200"></select>
+              <button id="addTimeWindowBtn" type="button" class="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white whitespace-nowrap">+ Add Time Window</button>
+            </div>
+          </div>
+
+          <div class="space-y-2">
+            <div class="flex items-center justify-between text-[11px] text-slate-400">
+              <span>24-Hour Active Schedule Preview</span>
+              <span class="font-mono text-slate-500">00:00 → 24:00</span>
+            </div>
+            <div id="scheduleTimeline" class="grid gap-0.5 p-1.5 rounded-lg bg-[#0B0F17] border border-slate-800" style="grid-template-columns: repeat(24, minmax(0, 1fr));"></div>
+          </div>
+
+          <div id="scheduleProfilesList" class="space-y-3"></div>
+        </section>
+      </div>
+    </form>
   </main>
 
   <script>
@@ -715,9 +822,10 @@
         const res = await fetch('/api/status');
         if (!res.ok) return;
         const s = await res.json();
-        $('headerPollInterval').textContent = `Interval: ${s.poll_interval_seconds}s`;
         $('statusHealth').textContent = s.poller_running ? 'Running' : 'Stopped';
-        $('statusHealth').className = s.poller_running ? 'font-semibold text-emerald-400' : 'font-semibold text-rose-400';
+        $('statusHealth').className = s.poller_running ? 'text-emerald-400 shrink-0' : 'text-rose-400 shrink-0';
+        $('statusPollInterval').textContent = `every ${s.poll_interval_seconds}s`;
+        $('statusActiveProfile').textContent = s.active_profile_name || '';
         $('statusWatches').textContent = `${s.active_watches} / ${s.total_watches}`;
         $('statusLastPoll').textContent = s.last_poll_at ? s.last_poll_at.replace('T', ' ').replace('Z', '') : 'Waiting...';
         const used = Number(s.api_calls_24h || 0);
@@ -747,9 +855,10 @@
         $('statusEstDaily').className = s.estimated_daily_calls > limit
           ? 'font-mono tabular-nums font-semibold text-amber-400'
           : 'font-mono tabular-nums font-semibold text-slate-100';
+        $('statusBatchMeta').classList.toggle('hidden', !s.batch_same_marketplace);
       } catch (err) {
         $('statusHealth').textContent = 'Offline';
-        $('statusHealth').className = 'font-semibold text-rose-400';
+        $('statusHealth').className = 'text-rose-400 shrink-0';
       }
     }
 
@@ -976,9 +1085,328 @@
       }
     });
 
+    // --- Settings & Schedule UI ---
+    const SCHEDULE_TIMEZONES = [
+      'UTC', 'Europe/London', 'Europe/Dublin', 'Europe/Berlin', 'Europe/Paris',
+      'Europe/Rome', 'Europe/Madrid', 'America/New_York', 'America/Chicago',
+      'America/Denver', 'America/Los_Angeles', 'America/Toronto', 'Australia/Sydney',
+    ];
+    const PROFILE_COLORS = [
+      { bg: 'bg-sky-500/80', dot: 'bg-sky-400', text: 'text-sky-300' },
+      { bg: 'bg-emerald-500/80', dot: 'bg-emerald-400', text: 'text-emerald-300' },
+      { bg: 'bg-amber-500/80', dot: 'bg-amber-400', text: 'text-amber-300' },
+      { bg: 'bg-violet-500/80', dot: 'bg-violet-400', text: 'text-violet-300' },
+      { bg: 'bg-rose-500/80', dot: 'bg-rose-400', text: 'text-rose-300' },
+      { bg: 'bg-cyan-500/80', dot: 'bg-cyan-400', text: 'text-cyan-300' },
+    ];
+    const START_TIMES = Array.from({ length: 48 }, (_, i) => `${String(Math.floor(i / 2)).padStart(2, '0')}:${i % 2 === 0 ? '00' : '30'}`);
+    const END_TIMES = [...START_TIMES.slice(1), '24:00'];
+    const WINDOW_PRESETS = [
+      { name: 'Night Quiet Hours', start_time: '00:00', end_time: '07:00', poll_interval_seconds: 300, enabled: true },
+      { name: 'Peak Evening', start_time: '18:00', end_time: '22:30', poll_interval_seconds: 30, enabled: true },
+      { name: 'Morning Commute', start_time: '07:00', end_time: '09:30', poll_interval_seconds: 45, enabled: true },
+      { name: 'Late Night', start_time: '23:00', end_time: '06:00', poll_interval_seconds: 240, enabled: true },
+    ];
+
+    state.settings = {
+      batch_same_marketplace: false,
+      aspect_poll_every_n_cycles: 3,
+      schedule_timezone: 'UTC',
+      profiles: [{ name: 'All Day (Default)', start_time: '00:00', end_time: '24:00', poll_interval_seconds: 60, enabled: true }],
+    };
+
+    function switchTab(tab) {
+      const isSettings = tab === 'settings';
+      $('monitorView').classList.toggle('hidden', isSettings);
+      $('settingsView').classList.toggle('hidden', !isSettings);
+      $('navMonitorBtn').className = !isSettings
+        ? 'py-4 border-b-2 border-sky-500 text-white transition-colors whitespace-nowrap'
+        : 'py-4 border-b-2 border-transparent text-slate-400 hover:text-slate-100 transition-colors whitespace-nowrap';
+      $('navSettingsBtn').className = isSettings
+        ? 'py-4 border-b-2 border-sky-500 text-white transition-colors whitespace-nowrap'
+        : 'py-4 border-b-2 border-transparent text-slate-400 hover:text-slate-100 transition-colors whitespace-nowrap';
+      if (isSettings) renderSettingsView();
+    }
+
+    $('navMonitorBtn').addEventListener('click', () => switchTab('monitor'));
+    $('navSettingsBtn').addEventListener('click', () => switchTab('settings'));
+
+    function parseHHMM(hhmm) {
+      const s = String(hhmm || '').trim();
+      if (s === '24:00') return 1440;
+      const m = /^(\d{2}):(\d{2})$/.exec(s);
+      if (!m) return null;
+      const h = Number(m[1]), min = Number(m[2]);
+      return (h >= 0 && h <= 23 && min >= 0 && min <= 59) ? h * 60 + min : null;
+    }
+
+    function profileDuration(p) {
+      const a = parseHHMM(p.start_time), b = parseHHMM(p.end_time);
+      if (a === null || b === null || a === b || (a === 0 && b === 1440)) return 1440;
+      return b > a ? b - a : 1440 - a + b;
+    }
+
+    function profileMatches(p, minute) {
+      if (!p.enabled) return false;
+      const a = parseHHMM(p.start_time), b = parseHHMM(p.end_time);
+      if (a === null || b === null) return false;
+      if (a === b || (a === 0 && b === 1440)) return true;
+      return b > a ? (minute >= a && minute < b) : (minute >= a || minute < b);
+    }
+
+    function resolveAtMinute(profiles, minute) {
+      const m = ((Math.floor(minute) % 1440) + 1440) % 1440;
+      const matches = profiles.map((p, idx) => ({ p, idx })).filter((x) => profileMatches(x.p, m));
+      if (!matches.length) return { intervalSeconds: 60, profileName: 'Fallback', index: 0 };
+      matches.sort((x, y) => (profileDuration(x.p) - profileDuration(y.p)) || (y.idx - x.idx));
+      return {
+        intervalSeconds: Math.max(10, Math.round(matches[0].p.poll_interval_seconds || 60)),
+        profileName: matches[0].p.name || 'Schedule',
+        index: matches[0].idx,
+      };
+    }
+
+    function formatHumanSec(sec) {
+      const s = Math.max(1, Math.round(sec));
+      if (s < 60) return `${s}s`;
+      const m = Math.floor(s / 60), r = s % 60;
+      return r === 0 ? `${s}s (${m}m)` : `${s}s (${m}m ${r}s)`;
+    }
+
+    function computeDailyEstimateFromDraft() {
+      const enabled = state.watches.filter((w) => w.enabled);
+      if (!enabled.length) return 0;
+      let pollsPerDay = 0;
+      for (let slot = 0; slot < 288; slot++) {
+        pollsPerDay += 300 / resolveAtMinute(state.settings.profiles, slot * 5).intervalSeconds;
+      }
+      const kwWatches = enabled.filter((w) => (w.query || '').trim() || (w.aliases || '').trim());
+      let kwCalls = kwWatches.length;
+      if (state.settings.batch_same_marketplace) {
+        kwCalls = new Set(kwWatches.map((w) => w.marketplace_id || 'EBAY_GB')).size;
+      }
+      const aspectWatches = enabled.filter((w) => (w.category_ids || '').trim() && (w.aspect_filter || '').trim()).length;
+      const aspectDiv = Math.max(1, Number(state.settings.aspect_poll_every_n_cycles) || 1);
+      return Math.round((kwCalls + aspectWatches / aspectDiv) * pollsPerDay);
+    }
+
+    function updateSettingsSummaryAndTimeline() {
+      const s = state.settings;
+      const now = new Date();
+      let nowMin = now.getUTCHours() * 60 + now.getUTCMinutes();
+      try {
+        const parts = new Intl.DateTimeFormat('en-GB', { timeZone: s.schedule_timezone || 'UTC', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(now);
+        const hh = Number(parts.find((p) => p.type === 'hour')?.value || 0) % 24;
+        const mm = Number(parts.find((p) => p.type === 'minute')?.value || 0) % 60;
+        nowMin = hh * 60 + mm;
+      } catch {}
+      const active = resolveAtMinute(s.profiles, nowMin);
+      $('settingsActiveInterval').textContent = `every ${formatHumanSec(active.intervalSeconds)}`;
+      $('settingsActiveProfile').textContent = active.profileName;
+
+      const est = computeDailyEstimateFromDraft();
+      const pct = Math.min(100, Math.round((est / 5000) * 100));
+      const over = est > 5000;
+      $('settingsProjectedDaily').textContent = `${est.toLocaleString()} / 5,000`;
+      $('settingsProjectedDaily').className = `mt-1 font-mono tabular-nums text-base font-semibold ${over ? 'text-amber-400' : 'text-emerald-400'}`;
+      $('settingsProjectedBar').style.width = `${pct}%`;
+      $('settingsProjectedBar').className = `h-full transition-all duration-200 ${over ? 'bg-amber-500' : pct >= 80 ? 'bg-sky-400' : 'bg-emerald-500'}`;
+      $('settingsOpt2Summary').innerHTML = s.batch_same_marketplace
+        ? '<span class="text-sky-400 font-medium">Option 2:</span> Marketplace batching ON'
+        : '<span class="text-slate-400 font-medium">Option 2:</span> Marketplace batching OFF';
+      const n = Number(s.aspect_poll_every_n_cycles) || 3;
+      $('settingAspectCyclesLabel').textContent = n === 1 ? 'Every cycle (1×)' : `Every ${n} cycles`;
+      $('settingsOpt3Summary').innerHTML = `<span class="text-amber-300 font-medium">Option 3:</span> Aspect sub-query every ${n === 1 ? 'cycle' : n + ' cycles'}`;
+
+      $('scheduleTimeline').innerHTML = Array.from({ length: 24 }, (_, h) => {
+        const res = resolveAtMinute(s.profiles, h * 60 + 15);
+        const col = PROFILE_COLORS[res.index % PROFILE_COLORS.length];
+        const title = `${String(h).padStart(2, '0')}:00–${String(h + 1).padStart(2, '0')}:00 · ${res.profileName} (every ${res.intervalSeconds}s)`;
+        return `<div title="${escapeHtml(title)}" class="flex flex-col items-center gap-1"><div class="w-full h-5 rounded-sm ${col.bg}"></div><span class="text-[9px] font-mono ${h % 4 === 0 ? 'text-slate-500' : 'text-transparent select-none'}">${h % 4 === 0 ? String(h).padStart(2, '0') : '·'}</span></div>`;
+      }).join('');
+    }
+
+    function renderSettingsView() {
+      const s = state.settings;
+      $('settingBatchMarketplace').checked = Boolean(s.batch_same_marketplace);
+      $('settingAspectCycles').value = String(s.aspect_poll_every_n_cycles || 3);
+
+      const tzList = SCHEDULE_TIMEZONES.includes(s.schedule_timezone) ? SCHEDULE_TIMEZONES : [s.schedule_timezone, ...SCHEDULE_TIMEZONES];
+      $('scheduleTimezone').innerHTML = tzList.map((tz) => `<option value="${escapeHtml(tz)}">${escapeHtml(tz)}</option>`).join('');
+      $('scheduleTimezone').value = s.schedule_timezone || 'UTC';
+
+      $('scheduleProfilesList').innerHTML = s.profiles.map((p, idx) => {
+        const col = PROFILE_COLORS[idx % PROFILE_COLORS.length];
+        const startOpts = START_TIMES.includes(p.start_time) ? START_TIMES : [...START_TIMES, p.start_time].sort();
+        const endOpts = END_TIMES.includes(p.end_time) ? END_TIMES : [...END_TIMES, p.end_time].sort();
+        const disableDel = s.profiles.length <= 1 ? 'disabled' : '';
+        return `
+          <div class="p-4 rounded-lg bg-[#0B0F17] border border-slate-800 space-y-3" data-profile-idx="${idx}">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <div class="flex items-center gap-2 flex-1 min-w-[160px]">
+                <span class="w-2.5 h-2.5 rounded-full shrink-0 ${p.enabled ? col.dot : 'bg-slate-600'}"></span>
+                <input type="text" data-field="name" value="${escapeHtml(p.name)}" class="w-full px-2.5 py-1.5 text-sm font-medium bg-[#111827] border border-slate-700 rounded-lg text-white" />
+              </div>
+              <div class="flex items-center gap-3">
+                <label class="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+                  <input type="checkbox" data-field="enabled" ${p.enabled ? 'checked' : ''} class="w-3.5 h-3.5 rounded accent-sky-500" />
+                  <span>Enabled</span>
+                </label>
+                <button type="button" data-action="remove-profile" ${disableDel} class="px-2 py-1 text-xs rounded border border-rose-900/60 text-rose-300 hover:bg-rose-950/50 disabled:opacity-30">Remove</button>
+              </div>
+            </div>
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 items-end">
+              <div>
+                <label class="block text-[11px] text-slate-400 mb-1">Start Time</label>
+                <select data-field="start_time" class="w-full px-2.5 py-1.5 text-xs font-mono bg-[#111827] border border-slate-700 rounded-lg text-slate-100">
+                  ${startOpts.map((t) => `<option value="${t}" ${t === p.start_time ? 'selected' : ''}>${t}</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="block text-[11px] text-slate-400 mb-1">End Time</label>
+                <select data-field="end_time" class="w-full px-2.5 py-1.5 text-xs font-mono bg-[#111827] border border-slate-700 rounded-lg text-slate-100">
+                  ${endOpts.map((t) => `<option value="${t}" ${t === p.end_time ? 'selected' : ''}>${t}</option>`).join('')}
+                </select>
+              </div>
+              <div class="col-span-2 text-right">
+                <span data-role="readout" class="text-xs font-mono tabular-nums font-semibold ${col.text}">Poll every ${escapeHtml(formatHumanSec(p.poll_interval_seconds))}</span>
+              </div>
+            </div>
+            <div class="space-y-1">
+              <input type="range" data-field="poll_interval_seconds" min="10" max="600" step="5" value="${Math.min(600, Math.max(10, p.poll_interval_seconds))}" class="w-full accent-sky-500 cursor-pointer" />
+              <div class="flex justify-between text-[10px] font-mono text-slate-500"><span>10s</span><span>60s (1m)</span><span>300s (5m)</span><span>600s (10m)</span></div>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      updateSettingsSummaryAndTimeline();
+    }
+
+    async function fetchSettings() {
+      try {
+        const res = await fetch('/api/settings');
+        if (!res.ok) return;
+        state.settings = await res.json();
+        if (!$('settingsView').classList.contains('hidden')) {
+          renderSettingsView();
+        }
+      } catch {}
+    }
+
+    $('settingBatchMarketplace').addEventListener('change', (e) => {
+      state.settings.batch_same_marketplace = e.target.checked;
+      updateSettingsSummaryAndTimeline();
+    });
+    $('settingAspectCycles').addEventListener('input', (e) => {
+      state.settings.aspect_poll_every_n_cycles = Number(e.target.value);
+      updateSettingsSummaryAndTimeline();
+    });
+    $('scheduleTimezone').addEventListener('change', (e) => {
+      state.settings.schedule_timezone = e.target.value;
+      updateSettingsSummaryAndTimeline();
+    });
+    $('addTimeWindowBtn').addEventListener('click', () => {
+      if (state.settings.profiles.length >= 12) return;
+      const used = new Set(state.settings.profiles.map((p) => p.name.toLowerCase()));
+      const preset = WINDOW_PRESETS.find((w) => !used.has(w.name.toLowerCase())) || {
+        name: `Time Window ${state.settings.profiles.length + 1}`,
+        start_time: '09:00',
+        end_time: '17:00',
+        poll_interval_seconds: 60,
+        enabled: true,
+      };
+      state.settings.profiles.push({ ...preset });
+      renderSettingsView();
+    });
+
+    $('scheduleProfilesList').addEventListener('input', (e) => {
+      const card = e.target.closest('[data-profile-idx]');
+      if (!card) return;
+      const idx = Number(card.dataset.profileIdx);
+      const field = e.target.dataset.field;
+      if (!field || !state.settings.profiles[idx]) return;
+      if (field === 'poll_interval_seconds') {
+        const val = Number(e.target.value);
+        state.settings.profiles[idx].poll_interval_seconds = val;
+        const readout = card.querySelector('[data-role="readout"]');
+        if (readout) readout.textContent = `Poll every ${formatHumanSec(val)}`;
+      } else if (field === 'name') {
+        state.settings.profiles[idx].name = e.target.value;
+      }
+      updateSettingsSummaryAndTimeline();
+    });
+
+    $('scheduleProfilesList').addEventListener('change', (e) => {
+      const card = e.target.closest('[data-profile-idx]');
+      if (!card) return;
+      const idx = Number(card.dataset.profileIdx);
+      const field = e.target.dataset.field;
+      if (!field || !state.settings.profiles[idx]) return;
+      if (field === 'enabled') {
+        state.settings.profiles[idx].enabled = e.target.checked;
+        renderSettingsView();
+      } else if (field === 'start_time' || field === 'end_time') {
+        state.settings.profiles[idx][field] = e.target.value;
+        updateSettingsSummaryAndTimeline();
+      }
+    });
+
+    $('scheduleProfilesList').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-action="remove-profile"]');
+      if (!btn || state.settings.profiles.length <= 1) return;
+      const card = btn.closest('[data-profile-idx]');
+      const idx = Number(card.dataset.profileIdx);
+      state.settings.profiles.splice(idx, 1);
+      renderSettingsView();
+    });
+
+    $('settingsView').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      $('settingsError').classList.add('hidden');
+      const btn = $('saveSettingsBtn');
+      btn.disabled = true;
+      btn.textContent = 'Saving...';
+      try {
+        const payload = {
+          batch_same_marketplace: Boolean(state.settings.batch_same_marketplace),
+          aspect_poll_every_n_cycles: Number(state.settings.aspect_poll_every_n_cycles) || 3,
+          schedule_timezone: state.settings.schedule_timezone || 'UTC',
+          profiles: state.settings.profiles.map((p, idx) => ({
+            name: String(p.name || '').trim(),
+            start_time: p.start_time,
+            end_time: p.end_time,
+            poll_interval_seconds: Math.max(10, Math.min(3600, Math.round(Number(p.poll_interval_seconds) || 60))),
+            enabled: Boolean(p.enabled),
+            sort_order: idx,
+          })),
+        };
+        const res = await fetch('/api/settings', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          const msg = Array.isArray(data.detail) ? data.detail[0]?.msg : data.detail;
+          throw new Error(msg || 'Failed to save settings.');
+        }
+        state.settings = data;
+        renderSettingsView();
+        await fetchStatus();
+        showToast(`Settings saved (active: "${data.active_profile_name}" @ ${data.active_poll_interval_seconds}s).`, 'success');
+      } catch (err) {
+        $('settingsError').textContent = err.message || 'Failed to save settings.';
+        $('settingsError').classList.remove('hidden');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Save Settings';
+      }
+    });
+
     (async function init() {
       await loadMarketplaces();
-      await Promise.all([fetchWatches(), fetchStatus()]);
+      await Promise.all([fetchWatches(), fetchStatus(), fetchSettings()]);
       setInterval(fetchStatus, 10000);
     })();
   </script>

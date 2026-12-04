@@ -1,7 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { ApiQuotaSnapshot, WatchConfig } from '../src/lib/ebayEngine.ts';
+import type {
+  ApiQuotaSnapshot,
+  AppSettings,
+  AppSettingsInput,
+  PollScheduleProfile,
+  WatchConfig,
+} from '../src/lib/ebayEngine.ts';
 
 export interface WatchInput {
   name: string;
@@ -131,7 +137,47 @@ export class WatchDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_api_quota_snapshots_fetched_at
         ON api_quota_snapshots (fetched_at);
+
+      CREATE TABLE IF NOT EXISTS app_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        batch_same_marketplace INTEGER NOT NULL DEFAULT 0,
+        aspect_poll_every_n_cycles INTEGER NOT NULL DEFAULT 3,
+        schedule_timezone TEXT NOT NULL DEFAULT 'UTC',
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS poll_schedule_profiles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        start_time TEXT NOT NULL,
+        end_time TEXT NOT NULL,
+        poll_interval_seconds INTEGER NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        sort_order INTEGER NOT NULL DEFAULT 0
+      );
     `);
+
+    const now = utcNowIso();
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO app_settings (
+          id, batch_same_marketplace, aspect_poll_every_n_cycles, schedule_timezone, updated_at
+        ) VALUES (1, 0, 3, 'UTC', ?)`
+      )
+      .run(now);
+
+    const countRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM poll_schedule_profiles')
+      .get() as { cnt: number } | undefined;
+    if (!countRow || Number(countRow.cnt) === 0) {
+      this.db
+        .prepare(
+          `INSERT INTO poll_schedule_profiles (
+            name, start_time, end_time, poll_interval_seconds, enabled, sort_order
+          ) VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run('All Day (Default)', '00:00', '24:00', 60, 1, 0);
+    }
   }
 
   close(): void {
@@ -352,5 +398,108 @@ export class WatchDatabase {
       `)
       .run(cutoff);
     return Number(info.changes);
+  }
+
+  getSettings(): AppSettings {
+    const row = this.db
+      .prepare(
+        'SELECT batch_same_marketplace, aspect_poll_every_n_cycles, schedule_timezone, updated_at FROM app_settings WHERE id = 1'
+      )
+      .get() as
+      | {
+          batch_same_marketplace: number;
+          aspect_poll_every_n_cycles: number;
+          schedule_timezone: string;
+          updated_at: string;
+        }
+      | undefined;
+
+    const profileRows = this.db
+      .prepare(
+        'SELECT id, name, start_time, end_time, poll_interval_seconds, enabled, sort_order FROM poll_schedule_profiles ORDER BY sort_order ASC, id ASC'
+      )
+      .all() as Array<{
+      id: number;
+      name: string;
+      start_time: string;
+      end_time: string;
+      poll_interval_seconds: number;
+      enabled: number;
+      sort_order: number;
+    }>;
+
+    const profiles: PollScheduleProfile[] = profileRows.map((p) => ({
+      id: Number(p.id),
+      name: String(p.name),
+      start_time: String(p.start_time),
+      end_time: String(p.end_time),
+      poll_interval_seconds: Math.max(5, Number(p.poll_interval_seconds)),
+      enabled: Boolean(p.enabled),
+      sort_order: Number(p.sort_order),
+    }));
+
+    return {
+      batch_same_marketplace: Boolean(row?.batch_same_marketplace),
+      aspect_poll_every_n_cycles: Math.max(1, Number(row?.aspect_poll_every_n_cycles ?? 3)),
+      schedule_timezone: String(row?.schedule_timezone || 'UTC'),
+      updated_at: String(row?.updated_at || utcNowIso()),
+      profiles:
+        profiles.length > 0
+          ? profiles
+          : [
+              {
+                name: 'All Day (Default)',
+                start_time: '00:00',
+                end_time: '24:00',
+                poll_interval_seconds: 60,
+                enabled: true,
+                sort_order: 0,
+              },
+            ],
+    };
+  }
+
+  saveSettings(input: AppSettingsInput): AppSettings {
+    const now = utcNowIso();
+    const aspectCycles = Math.max(1, Math.min(20, Math.round(input.aspect_poll_every_n_cycles || 3)));
+    const timezone = (input.schedule_timezone || 'UTC').trim() || 'UTC';
+
+    this.db.exec('BEGIN');
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO app_settings (
+            id, batch_same_marketplace, aspect_poll_every_n_cycles, schedule_timezone, updated_at
+          ) VALUES (1, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            batch_same_marketplace = excluded.batch_same_marketplace,
+            aspect_poll_every_n_cycles = excluded.aspect_poll_every_n_cycles,
+            schedule_timezone = excluded.schedule_timezone,
+            updated_at = excluded.updated_at`
+        )
+        .run(input.batch_same_marketplace ? 1 : 0, aspectCycles, timezone, now);
+
+      this.db.prepare('DELETE FROM poll_schedule_profiles').run();
+      const insertProfile = this.db.prepare(
+        `INSERT INTO poll_schedule_profiles (
+          name, start_time, end_time, poll_interval_seconds, enabled, sort_order
+        ) VALUES (?, ?, ?, ?, ?, ?)`
+      );
+      input.profiles.forEach((p, idx) => {
+        insertProfile.run(
+          p.name.trim() || `Window ${idx + 1}`,
+          p.start_time.trim(),
+          p.end_time.trim(),
+          Math.max(10, Math.min(3600, Math.round(p.poll_interval_seconds))),
+          p.enabled ? 1 : 0,
+          idx
+        );
+      });
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+    return this.getSettings();
   }
 }
