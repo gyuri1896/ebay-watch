@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -947,6 +947,14 @@ app = FastAPI(
 )
 
 
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
+
+
 @app.get("/", include_in_schema=False)
 async def serve_dashboard() -> FileResponse:
     return FileResponse(STATIC_INDEX_PATH)
@@ -990,15 +998,30 @@ async def api_create_watch(payload: WatchCreate) -> dict[str, Any]:
 
 @app.put("/api/watches/{watch_id}")
 async def api_update_watch(watch_id: int, payload: WatchUpdate) -> dict[str, Any]:
+    existing = await asyncio.to_thread(db.get_watch, watch_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Watch not found.")
+
     update_data = payload.model_dump(exclude_unset=True)
+    merged = {**existing, **update_data}
     if (
-        "min_price" in update_data
-        and "max_price" in update_data
-        and update_data["min_price"] is not None
-        and update_data["max_price"] is not None
-        and update_data["min_price"] > update_data["max_price"]
+        merged.get("min_price") is not None
+        and merged.get("max_price") is not None
+        and merged["min_price"] > merged["max_price"]
     ):
         raise HTTPException(status_code=422, detail="min_price cannot exceed max_price.")
+
+    merged_query = str(merged.get("query") or "").strip()
+    merged_aliases = str(merged.get("aliases") or "").strip()
+    merged_category_ids = str(merged.get("category_ids") or "").strip()
+    merged_aspect_filter = str(merged.get("aspect_filter") or "").strip()
+    if merged_aspect_filter and not merged_category_ids:
+        raise HTTPException(status_code=422, detail="aspect_filter requires category_ids.")
+    if not (merged_query or merged_aliases) and not (merged_category_ids and merged_aspect_filter):
+        raise HTTPException(
+            status_code=422,
+            detail="Provide a search query, custom aliases, or both category_ids and aspect_filter.",
+        )
 
     updated = await asyncio.to_thread(db.update_watch, watch_id, update_data)
     if not updated:

@@ -188,15 +188,33 @@ function normalizeBuyingOptions(raw: unknown): string {
   return cleaned.join(',');
 }
 
+function normalizeNumericIdList(raw: string, label: string, maxLen: number): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.length > maxLen) {
+    throw new Error(`${label} must be at most ${maxLen} characters.`);
+  }
+  const parts = trimmed
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) {
+      throw new Error(`${label} must be comma-separated numeric IDs.`);
+    }
+  }
+  return parts.join(',');
+}
+
 function parseWatchPayload(body: Record<string, unknown>, requireSaveFields: boolean): WatchInput {
   const name = String(body.name ?? '').trim();
   const query = String(body.query ?? '').trim();
   const marketplaceId = String(body.marketplace_id ?? 'EBAY_GB').trim().toUpperCase();
-  const categoryIds = String(body.category_ids ?? '').trim();
+  const categoryIds = normalizeNumericIdList(String(body.category_ids ?? ''), 'category_ids', 120);
   const minPrice = parsePriceField(body.min_price, 'min_price');
   const maxPrice = parsePriceField(body.max_price, 'max_price');
   const buyingOptions = normalizeBuyingOptions(body.buying_options);
-  const conditionIds = String(body.condition_ids ?? '').trim();
+  const conditionIds = normalizeNumericIdList(String(body.condition_ids ?? ''), 'condition_ids', 120);
   const enableTypoSearch = Boolean(body.enable_typo_search);
   const aliases = String(body.aliases ?? '').trim();
   const aspectFilter = String(body.aspect_filter ?? '').trim();
@@ -204,6 +222,21 @@ function parseWatchPayload(body: Record<string, unknown>, requireSaveFields: boo
   const ntfyTopic = String(body.ntfy_topic ?? '').trim();
   const enabled = body.enabled === undefined ? true : Boolean(body.enabled);
 
+  if (query.length > 250) {
+    throw new Error('Search query must be at most 250 characters.');
+  }
+  if (buyingOptions.length > 80) {
+    throw new Error('buying_options must be at most 80 characters.');
+  }
+  if (aliases.length > 500) {
+    throw new Error('aliases must be at most 500 characters.');
+  }
+  if (aspectFilter.length > 500) {
+    throw new Error('aspect_filter must be at most 500 characters.');
+  }
+  if (excludeKeywords.length > 500) {
+    throw new Error('exclude_keywords must be at most 500 characters.');
+  }
   if (!ALLOWED_MARKETPLACES.has(marketplaceId)) {
     throw new Error(`Unsupported marketplace_id: ${marketplaceId}`);
   }
@@ -826,6 +859,11 @@ function startBackgroundPoller(): void {
 async function startServer(): Promise<void> {
   const app = express();
   app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
   app.use(express.json({ limit: '256kb' }));
 
   app.get('/healthz', (_req: Request, res: Response) => {

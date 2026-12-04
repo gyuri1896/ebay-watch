@@ -907,10 +907,10 @@
               </div>
             </div>
             <div class="mt-3 flex flex-wrap items-center gap-2">
-              <button type="button" data-action="edit" data-id="${w.id}" class="px-2.5 py-1 text-xs font-medium rounded-md border border-slate-700 text-slate-200 hover:bg-slate-800">Edit</button>
-              <button type="button" data-action="toggle" data-id="${w.id}" class="px-2.5 py-1 text-xs font-medium rounded-md border border-slate-700 text-slate-200 hover:bg-slate-800">${w.enabled ? 'Pause' : 'Resume'}</button>
-              <button type="button" data-action="test" data-id="${w.id}" class="px-2.5 py-1 text-xs font-medium rounded-md border border-slate-700 text-sky-300 hover:bg-slate-800">Test Push</button>
-              <button type="button" data-action="delete" data-id="${w.id}" class="px-2.5 py-1 text-xs font-medium rounded-md border border-rose-900/70 text-rose-300 hover:bg-rose-950/60">Delete</button>
+              <button type="button" data-action="edit" data-id="${Number(w.id)}" class="px-2.5 py-1 text-xs font-medium rounded-md border border-slate-700 text-slate-200 hover:bg-slate-800">Edit</button>
+              <button type="button" data-action="toggle" data-id="${Number(w.id)}" class="px-2.5 py-1 text-xs font-medium rounded-md border border-slate-700 text-slate-200 hover:bg-slate-800">${w.enabled ? 'Pause' : 'Resume'}</button>
+              <button type="button" data-action="test" data-id="${Number(w.id)}" class="px-2.5 py-1 text-xs font-medium rounded-md border border-slate-700 text-sky-300 hover:bg-slate-800">Test Push</button>
+              <button type="button" data-action="delete" data-id="${Number(w.id)}" class="px-2.5 py-1 text-xs font-medium rounded-md border border-rose-900/70 text-rose-300 hover:bg-rose-950/60">Delete</button>
             </div>
           </div>
         `;
@@ -1387,13 +1387,13 @@
               <div>
                 <label class="block text-[11px] text-slate-400 mb-1">Start Time</label>
                 <select data-field="start_time" class="w-full px-2.5 py-1.5 text-xs font-mono bg-[#111827] border border-slate-700 rounded-lg text-slate-100">
-                  ${startOpts.map((t) => `<option value="${t}" ${t === p.start_time ? 'selected' : ''}>${t}</option>`).join('')}
+                  ${startOpts.map((t) => `<option value="${escapeHtml(t)}" ${t === p.start_time ? 'selected' : ''}>${escapeHtml(t)}</option>`).join('')}
                 </select>
               </div>
               <div>
                 <label class="block text-[11px] text-slate-400 mb-1">End Time</label>
                 <select data-field="end_time" class="w-full px-2.5 py-1.5 text-xs font-mono bg-[#111827] border border-slate-700 rounded-lg text-slate-100">
-                  ${endOpts.map((t) => `<option value="${t}" ${t === p.end_time ? 'selected' : ''}>${t}</option>`).join('')}
+                  ${endOpts.map((t) => `<option value="${escapeHtml(t)}" ${t === p.end_time ? 'selected' : ''}>${escapeHtml(t)}</option>`).join('')}
                 </select>
               </div>
               <div class="col-span-2 text-right">
@@ -1401,7 +1401,7 @@
               </div>
             </div>
             <div class="space-y-1">
-              <input type="range" data-field="poll_interval_seconds" min="10" max="600" step="5" value="${Math.min(600, Math.max(10, p.poll_interval_seconds))}" class="w-full accent-sky-500 cursor-pointer" />
+              <input type="range" data-field="poll_interval_seconds" min="10" max="600" step="5" value="${Math.min(600, Math.max(10, Number(p.poll_interval_seconds) || 60))}" class="w-full accent-sky-500 cursor-pointer" />
               <div class="flex justify-between text-[10px] font-mono text-slate-500"><span>10s</span><span>60s (1m)</span><span>300s (5m)</span><span>600s (10m)</span></div>
             </div>
           </div>

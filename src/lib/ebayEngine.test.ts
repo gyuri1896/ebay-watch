@@ -278,11 +278,11 @@ test('normalizeEbayItem reads currentBidPrice and bidCount for AUCTION listings 
 
 test('buildDockgeComposeYaml generates paste-only GHCR and direct GitHub URL compose files with named volumes', () => {
   const ghcrYaml = buildDockgeComposeYaml({
-    githubUser: 'GyuriDev',
+    githubUser: 'example-user',
     repoName: 'eBay-Watch',
     mode: 'ghcr',
   });
-  assert.ok(ghcrYaml.includes('image: ghcr.io/gyuridev/ebay-watch:latest'));
+  assert.ok(ghcrYaml.includes('image: ghcr.io/example-user/ebay-watch:latest'));
   assert.ok(ghcrYaml.includes('ebay-data:/data'));
   assert.ok(ghcrYaml.includes('"4444:80"'));
   assert.ok(ghcrYaml.includes('EBAY_CLIENT_ID='));
@@ -295,11 +295,11 @@ test('buildDockgeComposeYaml generates paste-only GHCR and direct GitHub URL com
   );
 
   const gitYaml = buildDockgeComposeYaml({
-    githubUser: 'GyuriDev',
+    githubUser: 'example-user',
     repoName: 'eBay-Watch',
     mode: 'git-build',
   });
-  assert.ok(gitYaml.includes('context: https://github.com/GyuriDev/eBay-Watch.git#main'));
+  assert.ok(gitYaml.includes('context: https://github.com/example-user/eBay-Watch.git#main'));
   assert.ok(gitYaml.includes('pull_policy: build'));
 });
 
