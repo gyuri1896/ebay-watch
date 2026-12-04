@@ -5,6 +5,7 @@ import {
   buildTypoAliasQuery,
   classifyAndFilterKeywordItems,
   deduplicateListings,
+  extractDominantCategoryId,
   formatAspectFilter,
   getMarketplace,
   MARKETPLACES,
@@ -46,6 +47,7 @@ export interface EbayRawItemSummary {
   condition?: string;
   conditionId?: string;
   categories?: Array<{ categoryId?: string }>;
+  leafCategoryIds?: string[];
   image?: { imageUrl?: string };
   thumbnailImages?: Array<{ imageUrl?: string }>;
   additionalImages?: Array<{ imageUrl?: string }>;
@@ -98,11 +100,20 @@ export function normalizeEbayItem(
       ? raw.bidCount
       : undefined;
 
-  const categoryIds = Array.isArray(raw.categories)
-    ? raw.categories
-        .map((c) => (c?.categoryId ? String(c.categoryId).trim() : ''))
-        .filter(Boolean)
-    : undefined;
+  const categoryIdSet = new Set<string>();
+  if (Array.isArray(raw.leafCategoryIds)) {
+    for (const cid of raw.leafCategoryIds) {
+      const cleaned = String(cid || '').trim();
+      if (cleaned) categoryIdSet.add(cleaned);
+    }
+  }
+  if (Array.isArray(raw.categories)) {
+    for (const c of raw.categories) {
+      const cleaned = c?.categoryId ? String(c.categoryId).trim() : '';
+      if (cleaned) categoryIdSet.add(cleaned);
+    }
+  }
+  const categoryIds = categoryIdSet.size > 0 ? Array.from(categoryIdSet) : undefined;
 
   return {
     itemId: String(raw.itemId || ''),
@@ -136,6 +147,7 @@ export class LiveEbayBrowseClient {
   private tokenExpiresAt = 0;
   private tokenPromise: Promise<string> | null = null;
   private apiCallTimestamps: number[] = [];
+  private dominantCategoryCache = new Map<string, { categoryId: string; expiresAt: number }>();
 
   private getCredentials(): { clientId: string; clientSecret: string } {
     const clientId = (process.env.EBAY_CLIENT_ID || '').trim();
@@ -238,11 +250,11 @@ export class LiveEbayBrowseClient {
     return this.tokenPromise;
   }
 
-  private async executeBrowseRequest(
+  private async executeBrowsePayloadRequest(
     marketplaceId: string,
     params: Record<string, string>,
     maxRetries = 3
-  ): Promise<EbayRawItemSummary[]> {
+  ): Promise<Record<string, unknown>> {
     const mp = getMarketplace(marketplaceId);
     let attempt = 0;
 
@@ -316,18 +328,72 @@ export class LiveEbayBrowseClient {
         throw new Error(`eBay Browse API error (HTTP ${resp.status}).`);
       }
 
-      const json = (await resp.json()) as { itemSummaries?: EbayRawItemSummary[] };
-      return Array.isArray(json.itemSummaries) ? json.itemSummaries : [];
+      return (await resp.json()) as Record<string, unknown>;
+    }
+  }
+
+  private async executeBrowseRequest(
+    marketplaceId: string,
+    params: Record<string, string>,
+    maxRetries = 3
+  ): Promise<EbayRawItemSummary[]> {
+    const json = (await this.executeBrowsePayloadRequest(marketplaceId, params, maxRetries)) as {
+      itemSummaries?: EbayRawItemSummary[];
+    };
+    return Array.isArray(json.itemSummaries) ? json.itemSummaries : [];
+  }
+
+  /**
+   * Resolve and cache (24h) the dominant eBay leaf category ID that eBay's search
+   * engine automatically selects for a plain query (e.g. "RTX 5090" -> "27386").
+   * Prevents OR-expressions `(term1,term2,...)` from losing eBay's automatic
+   * category narrowing and returning cross-category noise (like gaming laptops).
+   */
+  async resolveDominantCategoryId(marketplaceId: string, query: string): Promise<string> {
+    const cleaned = query.trim().replace(/\s+/g, ' ');
+    if (!cleaned) return '';
+    const mp = getMarketplace(marketplaceId).id;
+    const cacheKey = `${mp}::${cleaned.toLowerCase()}`;
+    const now = Date.now();
+    const cached = this.dominantCategoryCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.categoryId;
+    }
+
+    try {
+      const payload = await this.executeBrowsePayloadRequest(
+        mp,
+        {
+          q: cleaned,
+          limit: '1',
+          fieldgroups: 'CATEGORY_REFINEMENTS,ASPECT_REFINEMENTS',
+        },
+        1
+      );
+      const categoryId = extractDominantCategoryId(payload);
+      // Cache hits for 24h; cache misses for 1h so transient empty searches retry later
+      this.dominantCategoryCache.set(cacheKey, {
+        categoryId,
+        expiresAt: now + (categoryId ? 86_400_000 : 3_600_000),
+      });
+      return categoryId;
+    } catch {
+      return '';
     }
   }
 
   async searchWatch(
     watch: LiveSearchParams,
     limit = 20,
-    options: { includeKeyword?: boolean; includeAspect?: boolean } = {}
+    options: {
+      includeKeyword?: boolean;
+      includeAspect?: boolean;
+      mergeNormalAndTypo?: boolean;
+    } = {}
   ): Promise<PreviewResponse> {
     const includeKeyword = options.includeKeyword !== false;
     const includeAspect = options.includeAspect !== false;
+    const mergeNormalAndTypo = options.mergeNormalAndTypo !== false;
     const marketplaceId = watch.marketplace_id || 'EBAY_GB';
     const query = (watch.query || '').trim();
     const categoryIds = (watch.category_ids || '')
@@ -350,24 +416,38 @@ export class LiveEbayBrowseClient {
       Boolean(watch.enable_typo_search),
       watch.aliases || ''
     );
-    // Option 1: merge Normal + Typo/Alias into 1 single Browse API call
     const mergedKeywordQuery = buildMergedKeywordQuery(
       query,
       Boolean(watch.enable_typo_search),
       watch.aliases || ''
     );
-    const hasMergedMultiTerm = Boolean(query && generatedTypoQuery);
+    const hasBothNormalAndTypo = Boolean(query && generatedTypoQuery);
+    const useMergedCall = mergeNormalAndTypo && hasBothNormalAndTypo;
     const rawFetchLimit = Math.min(
-      hasMergedMultiTerm ? 100 : 60,
-      Math.max(requestedLimit, requestedLimit * (hasMergedMultiTerm ? 4 : 3))
+      useMergedCall ? 100 : 60,
+      Math.max(requestedLimit, requestedLimit * (useMergedCall ? 4 : 3))
     );
 
-    const baseParams: Record<string, string> = {
+    // Resolve cached dominant category whenever an OR-query (merged or typo-only) runs without explicit category_ids
+    let inferredCategoryId = '';
+    if (!categoryIds && includeKeyword && generatedTypoQuery && query) {
+      inferredCategoryId = await this.resolveDominantCategoryId(marketplaceId, query);
+    }
+    const effectiveCategoryIdsForOr = categoryIds || inferredCategoryId;
+
+    const basePlainParams: Record<string, string> = {
       sort: 'newlyListed',
       limit: String(rawFetchLimit),
     };
-    if (categoryIds) baseParams.category_ids = categoryIds;
-    if (browseFilter) baseParams.filter = browseFilter;
+    if (categoryIds) basePlainParams.category_ids = categoryIds;
+    if (browseFilter) basePlainParams.filter = browseFilter;
+
+    const baseOrParams: Record<string, string> = {
+      sort: 'newlyListed',
+      limit: String(rawFetchLimit),
+    };
+    if (effectiveCategoryIdsForOr) baseOrParams.category_ids = effectiveCategoryIdsForOr;
+    if (browseFilter) baseOrParams.filter = browseFilter;
 
     const formattedAspectFilter = formatAspectFilter(categoryIds, watch.aspect_filter || '');
 
@@ -376,37 +456,82 @@ export class LiveEbayBrowseClient {
     const strategies: MatchSource[] = [];
     let apiCallsUsed = 0;
 
-    if (includeKeyword && mergedKeywordQuery) {
-      if (query) strategies.push('Normal');
-      if (generatedTypoQuery) strategies.push('Typo/Alias');
-      apiCallsUsed += 1;
-      const rawItems = await this.executeBrowseRequest(marketplaceId, {
-        ...baseParams,
-        q: mergedKeywordQuery,
-      });
-      const defaultSource: MatchSource = query ? 'Normal' : 'Typo/Alias';
-      const normalized = rawItems.map((raw) =>
-        normalizeEbayItem(raw, defaultSource, marketplaceId)
-      );
-      const classified = classifyAndFilterKeywordItems(
-        normalized,
-        query,
-        Boolean(watch.enable_typo_search),
-        watch.aliases || ''
-      );
-      const { kept, dropped } = applyExcludeFilter(
-        classified.kept,
-        watch.exclude_keywords || ''
-      );
-      totalExcluded += classified.dropped + dropped;
-      collected.push(...kept);
+    if (includeKeyword) {
+      if (useMergedCall && mergedKeywordQuery) {
+        // Option 1 ON: single merged Normal + Typo/Alias OR-query (1 API call)
+        strategies.push('Normal', 'Typo/Alias');
+        apiCallsUsed += 1;
+        const rawItems = await this.executeBrowseRequest(marketplaceId, {
+          ...baseOrParams,
+          q: mergedKeywordQuery,
+        });
+        const normalized = rawItems.map((raw) =>
+          normalizeEbayItem(raw, 'Normal', marketplaceId)
+        );
+        const classified = classifyAndFilterKeywordItems(
+          normalized,
+          query,
+          Boolean(watch.enable_typo_search),
+          watch.aliases || ''
+        );
+        const { kept, dropped } = applyExcludeFilter(
+          classified.kept,
+          watch.exclude_keywords || ''
+        );
+        totalExcluded += classified.dropped + dropped;
+        collected.push(...kept);
+      } else {
+        // Option 1 OFF (or only 1 keyword strategy configured): run plain Normal and/or separate Typo/Alias
+        if (query) {
+          strategies.push('Normal');
+          apiCallsUsed += 1;
+          const rawItems = await this.executeBrowseRequest(marketplaceId, {
+            ...basePlainParams,
+            q: query,
+          });
+          const normalized = rawItems.map((raw) =>
+            normalizeEbayItem(raw, 'Normal', marketplaceId)
+          );
+          const classified = classifyAndFilterKeywordItems(normalized, query, false, '');
+          const { kept, dropped } = applyExcludeFilter(
+            classified.kept,
+            watch.exclude_keywords || ''
+          );
+          totalExcluded += classified.dropped + dropped;
+          collected.push(...kept);
+        }
+
+        if (generatedTypoQuery) {
+          strategies.push('Typo/Alias');
+          apiCallsUsed += 1;
+          const rawItems = await this.executeBrowseRequest(marketplaceId, {
+            ...baseOrParams,
+            q: generatedTypoQuery,
+          });
+          const normalized = rawItems.map((raw) =>
+            normalizeEbayItem(raw, 'Typo/Alias', marketplaceId)
+          );
+          const classified = classifyAndFilterKeywordItems(
+            normalized,
+            query,
+            Boolean(watch.enable_typo_search),
+            watch.aliases || ''
+          );
+          const { kept, dropped } = applyExcludeFilter(
+            classified.kept,
+            watch.exclude_keywords || ''
+          );
+          totalExcluded += classified.dropped + dropped;
+          collected.push(...kept);
+        }
+      }
     }
 
     if (includeAspect && formattedAspectFilter) {
       strategies.push('Hidden/Aspect');
       apiCallsUsed += 1;
       const aspectParams: Record<string, string> = {
-        ...baseParams,
+        ...basePlainParams,
         aspect_filter: formattedAspectFilter,
       };
       const rawItems = await this.executeBrowseRequest(marketplaceId, aspectParams);
@@ -422,9 +547,10 @@ export class LiveEbayBrowseClient {
 
     return {
       items: deduped,
-      generated_typo_query: hasMergedMultiTerm ? mergedKeywordQuery : generatedTypoQuery,
+      generated_typo_query: useMergedCall ? mergedKeywordQuery : generatedTypoQuery,
       formatted_aspect_filter: formattedAspectFilter,
       browse_filter: browseFilter,
+      inferred_category_id: inferredCategoryId || undefined,
       strategies_executed: strategies,
       excluded_count: totalExcluded,
       api_calls_used: apiCallsUsed,

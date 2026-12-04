@@ -140,6 +140,7 @@ export class WatchDatabase {
 
       CREATE TABLE IF NOT EXISTS app_settings (
         id INTEGER PRIMARY KEY CHECK (id = 1),
+        merge_normal_and_typo INTEGER NOT NULL DEFAULT 1,
         batch_same_marketplace INTEGER NOT NULL DEFAULT 0,
         aspect_poll_every_n_cycles INTEGER NOT NULL DEFAULT 3,
         schedule_timezone TEXT NOT NULL DEFAULT 'UTC',
@@ -157,12 +158,21 @@ export class WatchDatabase {
       );
     `);
 
+    const settingsCols = this.db
+      .prepare('PRAGMA table_info(app_settings)')
+      .all() as Array<{ name: string }>;
+    if (!settingsCols.some((c) => c.name === 'merge_normal_and_typo')) {
+      this.db.exec(
+        'ALTER TABLE app_settings ADD COLUMN merge_normal_and_typo INTEGER NOT NULL DEFAULT 1;'
+      );
+    }
+
     const now = utcNowIso();
     this.db
       .prepare(
         `INSERT OR IGNORE INTO app_settings (
-          id, batch_same_marketplace, aspect_poll_every_n_cycles, schedule_timezone, updated_at
-        ) VALUES (1, 0, 3, 'UTC', ?)`
+          id, merge_normal_and_typo, batch_same_marketplace, aspect_poll_every_n_cycles, schedule_timezone, updated_at
+        ) VALUES (1, 1, 0, 3, 'UTC', ?)`
       )
       .run(now);
 
@@ -403,10 +413,11 @@ export class WatchDatabase {
   getSettings(): AppSettings {
     const row = this.db
       .prepare(
-        'SELECT batch_same_marketplace, aspect_poll_every_n_cycles, schedule_timezone, updated_at FROM app_settings WHERE id = 1'
+        'SELECT merge_normal_and_typo, batch_same_marketplace, aspect_poll_every_n_cycles, schedule_timezone, updated_at FROM app_settings WHERE id = 1'
       )
       .get() as
       | {
+          merge_normal_and_typo: number;
           batch_same_marketplace: number;
           aspect_poll_every_n_cycles: number;
           schedule_timezone: string;
@@ -439,6 +450,8 @@ export class WatchDatabase {
     }));
 
     return {
+      merge_normal_and_typo:
+        row?.merge_normal_and_typo === undefined ? true : Boolean(row.merge_normal_and_typo),
       batch_same_marketplace: Boolean(row?.batch_same_marketplace),
       aspect_poll_every_n_cycles: Math.max(1, Number(row?.aspect_poll_every_n_cycles ?? 3)),
       schedule_timezone: String(row?.schedule_timezone || 'UTC'),
@@ -461,6 +474,7 @@ export class WatchDatabase {
 
   saveSettings(input: AppSettingsInput): AppSettings {
     const now = utcNowIso();
+    const mergeNormalAndTypo = input.merge_normal_and_typo !== false ? 1 : 0;
     const aspectCycles = Math.max(1, Math.min(20, Math.round(input.aspect_poll_every_n_cycles || 3)));
     const timezone = (input.schedule_timezone || 'UTC').trim() || 'UTC';
 
@@ -469,15 +483,16 @@ export class WatchDatabase {
       this.db
         .prepare(
           `INSERT INTO app_settings (
-            id, batch_same_marketplace, aspect_poll_every_n_cycles, schedule_timezone, updated_at
-          ) VALUES (1, ?, ?, ?, ?)
+            id, merge_normal_and_typo, batch_same_marketplace, aspect_poll_every_n_cycles, schedule_timezone, updated_at
+          ) VALUES (1, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
+            merge_normal_and_typo = excluded.merge_normal_and_typo,
             batch_same_marketplace = excluded.batch_same_marketplace,
             aspect_poll_every_n_cycles = excluded.aspect_poll_every_n_cycles,
             schedule_timezone = excluded.schedule_timezone,
             updated_at = excluded.updated_at`
         )
-        .run(input.batch_same_marketplace ? 1 : 0, aspectCycles, timezone, now);
+        .run(mergeNormalAndTypo, input.batch_same_marketplace ? 1 : 0, aspectCycles, timezone, now);
 
       this.db.prepare('DELETE FROM poll_schedule_profiles').run();
       const insertProfile = this.db.prepare(

@@ -19,8 +19,9 @@ import { DeployGuideView } from './components/DeployGuideView';
 import { BrandLogo } from './components/BrandLogo';
 import { LogsPanel } from './components/LogsPanel';
 import { SettingsView } from './components/SettingsView';
+import { ManualView } from './components/ManualView';
 
-type ActiveTab = 'monitor' | 'settings' | 'files' | 'deploy';
+type ActiveTab = 'monitor' | 'settings' | 'manual' | 'files' | 'deploy';
 
 interface NotificationToast {
   id: number;
@@ -449,6 +450,19 @@ export default function App() {
             </button>
             <button
               type="button"
+              data-testid="nav-manual"
+              onClick={() => setActiveTab('manual')}
+              aria-current={activeTab === 'manual' ? 'page' : undefined}
+              className={`py-4 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'manual'
+                  ? 'border-sky-500 text-white'
+                  : 'border-transparent text-slate-400 hover:text-slate-100'
+              }`}
+            >
+              Manual
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab('files')}
               aria-current={activeTab === 'files' ? 'page' : undefined}
               className={`py-4 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
@@ -513,6 +527,7 @@ export default function App() {
                 watches={watches}
                 isLoading={watchesLoading}
                 editingId={editingId}
+                mergeNormalAndTypo={appSettings?.merge_normal_and_typo ?? true}
                 onRefresh={() => void Promise.all([fetchWatches(), fetchStatus()])}
                 onEdit={handleEditWatch}
                 onToggleEnabled={(w) => void handleToggleEnabled(w)}
@@ -531,6 +546,10 @@ export default function App() {
             isLoading={settingsLoading}
             onSave={handleSaveSettings}
           />
+        )}
+
+        {activeTab === 'manual' && (
+          <ManualView onNavigate={(tab) => setActiveTab(tab)} />
         )}
 
         {activeTab === 'files' && <ProjectFilesView />}

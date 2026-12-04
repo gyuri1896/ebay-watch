@@ -248,6 +248,8 @@ function parseWatchPayload(body: Record<string, unknown>, requireSaveFields: boo
 }
 
 function parseSettingsPayload(body: Record<string, unknown>): AppSettingsInput {
+  const mergeNormalAndTypo =
+    body.merge_normal_and_typo === undefined ? true : Boolean(body.merge_normal_and_typo);
   const batchSameMarketplace = Boolean(body.batch_same_marketplace);
   const rawAspect = Number(body.aspect_poll_every_n_cycles ?? 3);
   if (!Number.isFinite(rawAspect) || rawAspect < 1 || rawAspect > 20) {
@@ -303,6 +305,7 @@ function parseSettingsPayload(body: Record<string, unknown>): AppSettingsInput {
   }
 
   return {
+    merge_normal_and_typo: mergeNormalAndTypo,
     batch_same_marketplace: batchSameMarketplace,
     aspect_poll_every_n_cycles: aspectPollEveryNCycles,
     schedule_timezone: scheduleTimezone,
@@ -464,7 +467,8 @@ async function processWatchItems(params: {
 async function pollSingleWatch(
   watch: WatchConfig,
   cycleNumber: number,
-  includeAspect = true
+  includeAspect = true,
+  mergeNormalAndTypo = true
 ): Promise<SingleWatchPollMetrics> {
   const startedAt = Date.now();
   const pollLimit = !watch.seeded ? 50 : 20;
@@ -472,6 +476,7 @@ async function pollSingleWatch(
   const result = await ebayClient.searchWatch(watch, pollLimit, {
     includeKeyword: true,
     includeAspect: effectiveIncludeAspect,
+    mergeNormalAndTypo,
   });
   const durationMs = Date.now() - startedAt;
   return processWatchItems({
@@ -623,7 +628,12 @@ async function runPollCycle(): Promise<number> {
   const accumulateSingle = async (watch: WatchConfig, includeAspect: boolean) => {
     try {
       const prevErr = pollerState.lastError;
-      const metrics = await pollSingleWatch(watch, cycleNumber, includeAspect);
+      const metrics = await pollSingleWatch(
+        watch,
+        cycleNumber,
+        includeAspect,
+        settings.merge_normal_and_typo
+      );
       totalMatched += metrics.matched;
       totalExcluded += metrics.excluded;
       totalNew += metrics.newCount;
@@ -653,8 +663,15 @@ async function runPollCycle(): Promise<number> {
 
     // 2. Partition seeded watches into keyword-eligible vs aspect-only
     const seeded = enabledWatches.filter((w) => w.seeded);
-    const seededKeyword = seeded.filter((w) =>
+    const seededKeywordRaw = seeded.filter((w) =>
       Boolean(buildMergedKeywordQuery(w.query, w.enable_typo_search, w.aliases))
+    );
+    const seededKeyword = await Promise.all(
+      seededKeywordRaw.map(async (w) => {
+        if (w.category_ids.trim() || !w.query.trim()) return w;
+        const inferredCat = await ebayClient.resolveDominantCategoryId(w.marketplace_id, w.query);
+        return inferredCat ? { ...w, category_ids: inferredCat } : w;
+      })
     );
     const seededAspectOnly = seeded.filter(
       (w) => !buildMergedKeywordQuery(w.query, w.enable_typo_search, w.aliases)
@@ -933,7 +950,10 @@ async function startServer(): Promise<void> {
 
     const startedAt = Date.now();
     try {
-      const result = await ebayClient.searchWatch(params, 10);
+      const settings = db.getSettings();
+      const result = await ebayClient.searchWatch(params, 10, {
+        mergeNormalAndTypo: settings.merge_normal_and_typo,
+      });
       const elapsedMs = Date.now() - startedAt;
       const strat = result.strategies_executed.join('+') || 'Normal';
       recordLog(
@@ -1030,7 +1050,7 @@ async function startServer(): Promise<void> {
       recordLog(
         'INFO',
         'settings',
-        `Settings saved: batching=${saved.batch_same_marketplace ? 'ON' : 'OFF'}, aspect_every=${saved.aspect_poll_every_n_cycles}x, tz=${saved.schedule_timezone}, windows=${saved.profiles.length} (active: "${active.profileName}" @ ${active.intervalSeconds}s)`
+        `Settings saved: merge_normal_typo=${saved.merge_normal_and_typo ? 'ON' : 'OFF'}, batching=${saved.batch_same_marketplace ? 'ON' : 'OFF'}, aspect_every=${saved.aspect_poll_every_n_cycles}x, tz=${saved.schedule_timezone}, windows=${saved.profiles.length} (active: "${active.profileName}" @ ${active.intervalSeconds}s)`
       );
       reschedulePollLoop(400);
       res.json({
@@ -1062,6 +1082,7 @@ async function startServer(): Promise<void> {
       poller_running: pollerState.running,
       poll_interval_seconds: active.intervalSeconds,
       active_profile_name: active.profileName,
+      merge_normal_and_typo: settings.merge_normal_and_typo,
       batch_same_marketplace: settings.batch_same_marketplace,
       aspect_poll_every_n_cycles: settings.aspect_poll_every_n_cycles,
       quota_check_interval_seconds: QUOTA_CHECK_INTERVAL_SECONDS,
@@ -1076,6 +1097,7 @@ async function startServer(): Promise<void> {
       api_quota_source: latestQuota ? 'ebay_api' : 'local_fallback',
       api_quota_error: pollerState.lastQuotaError,
       estimated_daily_calls: estimateDailyApiCalls(watches, active.intervalSeconds, {
+        mergeNormalAndTypo: settings.merge_normal_and_typo,
         batchSameMarketplace: settings.batch_same_marketplace,
         aspectPollEveryNCycles: settings.aspect_poll_every_n_cycles,
         scheduleProfiles: settings.profiles,

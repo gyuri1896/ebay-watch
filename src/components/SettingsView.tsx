@@ -106,6 +106,7 @@ export function SettingsView({
   isLoading,
   onSave,
 }: SettingsViewProps) {
+  const [mergeNormalAndTypo, setMergeNormalAndTypo] = useState<boolean>(true);
   const [batchSameMarketplace, setBatchSameMarketplace] = useState<boolean>(false);
   const [aspectEvery, setAspectEvery] = useState<number>(3);
   const [timezone, setTimezone] = useState<string>('UTC');
@@ -116,6 +117,7 @@ export function SettingsView({
 
   useEffect(() => {
     if (!settings) return;
+    setMergeNormalAndTypo(settings.merge_normal_and_typo !== false);
     setBatchSameMarketplace(Boolean(settings.batch_same_marketplace));
     setAspectEvery(Math.max(1, Math.min(20, settings.aspect_poll_every_n_cycles || 3)));
     setTimezone(settings.schedule_timezone || 'UTC');
@@ -136,21 +138,34 @@ export function SettingsView({
   const estimatedDailyCalls = useMemo(
     () =>
       estimateDailyApiCalls(watches, activeNow.intervalSeconds, {
+        mergeNormalAndTypo,
         batchSameMarketplace,
         aspectPollEveryNCycles: aspectEvery,
         scheduleProfiles: profiles,
       }),
-    [watches, activeNow.intervalSeconds, batchSameMarketplace, aspectEvery, profiles]
+    [watches, activeNow.intervalSeconds, mergeNormalAndTypo, batchSameMarketplace, aspectEvery, profiles]
   );
 
-  const unbatchedDailyCalls = useMemo(
+  const unmergedDailyCalls = useMemo(
     () =>
       estimateDailyApiCalls(watches, activeNow.intervalSeconds, {
+        mergeNormalAndTypo: false,
         batchSameMarketplace: false,
         aspectPollEveryNCycles: aspectEvery,
         scheduleProfiles: profiles,
       }),
     [watches, activeNow.intervalSeconds, aspectEvery, profiles]
+  );
+
+  const unbatchedDailyCalls = useMemo(
+    () =>
+      estimateDailyApiCalls(watches, activeNow.intervalSeconds, {
+        mergeNormalAndTypo,
+        batchSameMarketplace: false,
+        aspectPollEveryNCycles: aspectEvery,
+        scheduleProfiles: profiles,
+      }),
+    [watches, activeNow.intervalSeconds, mergeNormalAndTypo, aspectEvery, profiles]
   );
 
   const enabledWatches = useMemo(() => watches.filter((w) => w.enabled), [watches]);
@@ -217,6 +232,7 @@ export function SettingsView({
 
   const handleReset = () => {
     if (!settings) return;
+    setMergeNormalAndTypo(settings.merge_normal_and_typo !== false);
     setBatchSameMarketplace(Boolean(settings.batch_same_marketplace));
     setAspectEvery(Math.max(1, Math.min(20, settings.aspect_poll_every_n_cycles || 3)));
     setTimezone(settings.schedule_timezone || 'UTC');
@@ -250,6 +266,7 @@ export function SettingsView({
     setIsSaving(true);
     try {
       const ok = await onSave({
+        merge_normal_and_typo: mergeNormalAndTypo,
         batch_same_marketplace: batchSameMarketplace,
         aspect_poll_every_n_cycles: aspectEvery,
         schedule_timezone: timezone,
@@ -368,7 +385,12 @@ export function SettingsView({
             <span className="text-[11px] text-slate-400 block">Active API Optimizations</span>
             <ul className="mt-1 space-y-0.5 text-xs text-slate-300">
               <li>
-                <span className="text-emerald-400 font-medium">Option 1:</span> Normal + Typo/Alias merged (1 call)
+                <span className={mergeNormalAndTypo ? 'text-emerald-400 font-medium' : 'text-slate-400 font-medium'}>
+                  Option 1:
+                </span>{' '}
+                {mergeNormalAndTypo
+                  ? 'Normal + Typo/Alias merged (1 call)'
+                  : 'Normal + Typo/Alias split (2 calls)'}
               </li>
               <li>
                 <span className={batchSameMarketplace ? 'text-sky-400 font-medium' : 'text-slate-400 font-medium'}>
@@ -407,23 +429,50 @@ export function SettingsView({
           </div>
 
           {/* Option 1 */}
-          <div className="p-4 rounded-lg bg-[#0B0F17] border border-slate-800 space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-sm font-medium text-white flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
-                Merged Normal + Typo/Alias Query
+          <div className="p-4 rounded-lg bg-[#0B0F17] border border-slate-800 space-y-2.5">
+            <label
+              htmlFor="setting-merge-normal-typo"
+              className="flex items-start justify-between gap-3 cursor-pointer"
+            >
+              <div>
+                <span className="text-sm font-medium text-white flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+                  Merge Normal + Typo/Alias Query (Optional)
+                </span>
+                <span className="text-xs text-slate-400 block mt-1 leading-relaxed">
+                  Combines your primary query, auto-typos, and aliases into 1 single eBay OR-query{' '}
+                  <code className="font-mono text-slate-300">(query,typo1,alias1,...)</code> with{' '}
+                  <code className="font-mono text-slate-300">limit=100</code>, then tags{' '}
+                  <span className="text-sky-300">Normal</span> vs{' '}
+                  <span className="text-amber-300">Typo/Alias</span> locally (50% fewer calls). Uncheck to run plain native Normal search and Typo/Alias as 2 separate calls.
+                </span>
+              </div>
+              <input
+                id="setting-merge-normal-typo"
+                data-testid="setting-merge-normal-typo"
+                type="checkbox"
+                checked={mergeNormalAndTypo}
+                onChange={(e) => {
+                  setMergeNormalAndTypo(e.target.checked);
+                  setIsDirty(true);
+                }}
+                className="mt-1 w-4 h-4 rounded border-slate-600 bg-[#0B0F17] accent-emerald-500 shrink-0"
+              />
+            </label>
+            <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
+              <span>
+                {batchSameMarketplace
+                  ? 'Bundled regions always combine keyword + typo terms'
+                  : mergeNormalAndTypo
+                  ? '1 call/poll for typo-enabled watches'
+                  : '2 calls/poll (native Normal + separate Typo OR)'}
               </span>
-              <span className="text-[11px] font-mono font-semibold text-emerald-400">
-                ALWAYS ON
-              </span>
+              {!batchSameMarketplace && mergeNormalAndTypo && unmergedDailyCalls > estimatedDailyCalls && (
+                <span className="text-emerald-400 shrink-0">
+                  Saves {(unmergedDailyCalls - estimatedDailyCalls).toLocaleString()} calls/day
+                </span>
+              )}
             </div>
-            <p className="text-xs text-slate-400 leading-relaxed">
-              Combines your primary query, auto-typos, and aliases into a single eBay OR-query{' '}
-              <code className="font-mono text-slate-300">(query,typo1,alias1,...)</code> with{' '}
-              <code className="font-mono text-slate-300">limit=100</code>, then tags{' '}
-              <span className="text-sky-300">Normal</span> vs{' '}
-              <span className="text-amber-300">Typo/Alias</span> locally. Cuts typo watch usage in half (50% fewer calls).
-            </p>
           </div>
 
           {/* Option 2 */}

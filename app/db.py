@@ -93,6 +93,7 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS app_settings (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                    merge_normal_and_typo INTEGER NOT NULL DEFAULT 1,
                     batch_same_marketplace INTEGER NOT NULL DEFAULT 0,
                     aspect_poll_every_n_cycles INTEGER NOT NULL DEFAULT 3,
                     schedule_timezone TEXT NOT NULL DEFAULT 'UTC',
@@ -110,13 +111,21 @@ class Database:
                 );
                 """
             )
+            col_names = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(app_settings)").fetchall()
+            }
+            if "merge_normal_and_typo" not in col_names:
+                conn.execute(
+                    "ALTER TABLE app_settings ADD COLUMN merge_normal_and_typo INTEGER NOT NULL DEFAULT 1"
+                )
             now = _utc_now_iso()
             conn.execute(
                 """
                 INSERT OR IGNORE INTO app_settings (
-                    id, batch_same_marketplace, aspect_poll_every_n_cycles,
-                    schedule_timezone, updated_at
-                ) VALUES (1, 0, 3, 'UTC', ?)
+                    id, merge_normal_and_typo, batch_same_marketplace,
+                    aspect_poll_every_n_cycles, schedule_timezone, updated_at
+                ) VALUES (1, 1, 0, 3, 'UTC', ?)
                 """,
                 (now,),
             )
@@ -400,8 +409,8 @@ class Database:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT batch_same_marketplace, aspect_poll_every_n_cycles,
-                       schedule_timezone, updated_at
+                SELECT merge_normal_and_typo, batch_same_marketplace,
+                       aspect_poll_every_n_cycles, schedule_timezone, updated_at
                 FROM app_settings
                 WHERE id = 1
                 """
@@ -440,6 +449,7 @@ class Database:
             ]
 
         return {
+            "merge_normal_and_typo": bool(row["merge_normal_and_typo"]) if row else True,
             "batch_same_marketplace": bool(row["batch_same_marketplace"]) if row else False,
             "aspect_poll_every_n_cycles": max(1, int(row["aspect_poll_every_n_cycles"])) if row else 3,
             "schedule_timezone": str(row["schedule_timezone"] or "UTC") if row else "UTC",
@@ -449,6 +459,7 @@ class Database:
 
     def save_settings(self, data: dict[str, Any]) -> dict[str, Any]:
         now = _utc_now_iso()
+        merge_enabled = 1 if data.get("merge_normal_and_typo", True) else 0
         batch_enabled = 1 if data.get("batch_same_marketplace") else 0
         aspect_cycles = max(1, min(20, int(data.get("aspect_poll_every_n_cycles") or 3)))
         timezone_str = str(data.get("schedule_timezone") or "UTC").strip() or "UTC"
@@ -458,16 +469,17 @@ class Database:
             conn.execute(
                 """
                 INSERT INTO app_settings (
-                    id, batch_same_marketplace, aspect_poll_every_n_cycles,
-                    schedule_timezone, updated_at
-                ) VALUES (1, ?, ?, ?, ?)
+                    id, merge_normal_and_typo, batch_same_marketplace,
+                    aspect_poll_every_n_cycles, schedule_timezone, updated_at
+                ) VALUES (1, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
+                    merge_normal_and_typo = excluded.merge_normal_and_typo,
                     batch_same_marketplace = excluded.batch_same_marketplace,
                     aspect_poll_every_n_cycles = excluded.aspect_poll_every_n_cycles,
                     schedule_timezone = excluded.schedule_timezone,
                     updated_at = excluded.updated_at
                 """,
-                (batch_enabled, aspect_cycles, timezone_str, now),
+                (merge_enabled, batch_enabled, aspect_cycles, timezone_str, now),
             )
             conn.execute("DELETE FROM poll_schedule_profiles")
             conn.executemany(

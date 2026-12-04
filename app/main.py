@@ -347,6 +347,7 @@ class PollScheduleProfileModel(BaseModel):
 
 
 class AppSettingsUpdate(BaseModel):
+    merge_normal_and_typo: bool = Field(default=True)
     batch_same_marketplace: bool = Field(default=False)
     aspect_poll_every_n_cycles: int = Field(default=3, ge=1, le=20)
     schedule_timezone: str = Field(default="UTC", min_length=1, max_length=64)
@@ -618,6 +619,7 @@ async def _poll_single_watch(
     watch: dict[str, Any],
     cycle_number: int,
     include_aspect: bool = True,
+    merge_normal_and_typo: bool = True,
 ) -> dict[str, int]:
     loop = asyncio.get_running_loop()
     started = loop.time()
@@ -628,6 +630,7 @@ async def _poll_single_watch(
         limit=poll_limit,
         include_keyword=True,
         include_aspect=effective_aspect,
+        merge_normal_and_typo=merge_normal_and_typo,
     )
     elapsed_ms = int(round((loop.time() - started) * 1000))
     return await _process_watch_items(
@@ -721,7 +724,12 @@ async def poll_loop() -> None:
                         nonlocal cycle_had_error, total_matched, total_excluded, total_new, alerts_sent, errors_count
                         try:
                             prev_err = poller_state.last_error
-                            metrics = await _poll_single_watch(w, cycle_number, include_aspect=inc_aspect)
+                            metrics = await _poll_single_watch(
+                                w,
+                                cycle_number,
+                                include_aspect=inc_aspect,
+                                merge_normal_and_typo=bool(settings.get("merge_normal_and_typo", True)),
+                            )
                             total_matched += metrics["matched"]
                             total_excluded += metrics["excluded"]
                             total_new += metrics["new"]
@@ -747,7 +755,7 @@ async def poll_loop() -> None:
                             await _run_single(w, True)
 
                         seeded = [w for w in enabled_watches if w["seeded"]]
-                        seeded_keyword = [
+                        seeded_keyword_raw = [
                             w
                             for w in seeded
                             if build_merged_keyword_query(
@@ -756,6 +764,15 @@ async def poll_loop() -> None:
                                 w.get("aliases"),
                             )
                         ]
+                        seeded_keyword: list[dict[str, Any]] = []
+                        for w in seeded_keyword_raw:
+                            if not (w.get("category_ids") or "").strip() and (w.get("query") or "").strip():
+                                inferred_cat = await ebay_client.resolve_dominant_category_id(
+                                    w["marketplace_id"], w["query"]
+                                )
+                                if inferred_cat:
+                                    w = {**w, "category_ids": inferred_cat}
+                            seeded_keyword.append(w)
                         seeded_aspect_only = [
                             w
                             for w in seeded
@@ -1018,7 +1035,12 @@ async def api_preview_search(payload: PreviewRequest) -> dict[str, Any]:
     started = loop.time()
     query_label = payload.query or payload.aspect_filter or ""
     try:
-        result = await ebay_client.search_watch(payload.model_dump(), limit=10)
+        settings = await asyncio.to_thread(db.get_settings)
+        result = await ebay_client.search_watch(
+            payload.model_dump(),
+            limit=10,
+            merge_normal_and_typo=bool(settings.get("merge_normal_and_typo", True)),
+        )
         elapsed_ms = int(round((loop.time() - started) * 1000))
         strat = "+".join(result.get("strategies_executed") or ["Normal"])
         preview_logger.info(
@@ -1130,7 +1152,8 @@ async def api_save_settings(payload: AppSettingsUpdate) -> dict[str, Any]:
         fallback_seconds=POLL_INTERVAL_SECONDS,
     )
     settings_logger.info(
-        'Settings saved: batching=%s, aspect_every=%sx, tz=%s, windows=%s (active: "%s" @ %ss)',
+        'Settings saved: merge_normal_typo=%s, batching=%s, aspect_every=%sx, tz=%s, windows=%s (active: "%s" @ %ss)',
+        "ON" if saved.get("merge_normal_and_typo", True) else "OFF",
         "ON" if saved["batch_same_marketplace"] else "OFF",
         saved["aspect_poll_every_n_cycles"],
         saved["schedule_timezone"],
@@ -1160,6 +1183,7 @@ async def api_status() -> dict[str, Any]:
     estimated_daily = estimate_daily_api_calls(
         watches,
         int(active["interval_seconds"]),
+        merge_normal_and_typo=bool(settings.get("merge_normal_and_typo", True)),
         batch_same_marketplace=bool(settings["batch_same_marketplace"]),
         aspect_poll_every_n_cycles=int(settings["aspect_poll_every_n_cycles"]),
         schedule_profiles=settings["profiles"],
@@ -1172,6 +1196,7 @@ async def api_status() -> dict[str, Any]:
         "poller_running": poller_state.running,
         "poll_interval_seconds": int(active["interval_seconds"]),
         "active_profile_name": active["profile_name"],
+        "merge_normal_and_typo": bool(settings.get("merge_normal_and_typo", True)),
         "batch_same_marketplace": bool(settings["batch_same_marketplace"]),
         "aspect_poll_every_n_cycles": int(settings["aspect_poll_every_n_cycles"]),
         "quota_check_interval_seconds": QUOTA_CHECK_INTERVAL_SECONDS,

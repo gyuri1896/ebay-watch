@@ -11,6 +11,7 @@ import {
   countWatchSubqueries,
   deduplicateListings,
   estimateDailyApiCalls,
+  extractDominantCategoryId,
   filterItemsByTitleRelevance,
   filterItemsForWatchLocally,
   formatAspectFilter,
@@ -646,6 +647,7 @@ test('WatchDatabase seeds default All Day 60s schedule and persists updated sett
   const db = new WatchDatabase(':memory:');
   try {
     const initial = db.getSettings();
+    assert.equal(initial.merge_normal_and_typo, true);
     assert.equal(initial.batch_same_marketplace, false);
     assert.equal(initial.aspect_poll_every_n_cycles, 3);
     assert.equal(initial.schedule_timezone, 'UTC');
@@ -656,6 +658,7 @@ test('WatchDatabase seeds default All Day 60s schedule and persists updated sett
     assert.equal(initial.profiles[0].poll_interval_seconds, 60);
 
     const saved = db.saveSettings({
+      merge_normal_and_typo: false,
       batch_same_marketplace: true,
       aspect_poll_every_n_cycles: 5,
       schedule_timezone: 'Europe/London',
@@ -664,6 +667,7 @@ test('WatchDatabase seeds default All Day 60s schedule and persists updated sett
         { name: 'Night Quiet', start_time: '00:00', end_time: '07:00', poll_interval_seconds: 300, enabled: true },
       ],
     });
+    assert.equal(saved.merge_normal_and_typo, false);
     assert.equal(saved.batch_same_marketplace, true);
     assert.equal(saved.aspect_poll_every_n_cycles, 5);
     assert.equal(saved.schedule_timezone, 'Europe/London');
@@ -672,6 +676,7 @@ test('WatchDatabase seeds default All Day 60s schedule and persists updated sett
     assert.equal(saved.profiles[1].poll_interval_seconds, 300);
 
     const reloaded = db.getSettings();
+    assert.equal(reloaded.merge_normal_and_typo, false);
     assert.equal(reloaded.batch_same_marketplace, true);
     assert.equal(reloaded.profiles.length, 2);
   } finally {
@@ -679,5 +684,88 @@ test('WatchDatabase seeds default All Day 60s schedule and persists updated sett
   }
 });
 
+test('Optional Option 1 toggle switches between 1 merged call and 2 split calls per typo watch', () => {
+  const typoWatch: WatchConfig = {
+    id: 101,
+    name: 'RTX 5090',
+    query: 'RTX 5090',
+    marketplace_id: 'EBAY_GB',
+    category_ids: '27386',
+    min_price: 500,
+    max_price: 2500,
+    buying_options: 'FIXED_PRICE',
+    condition_ids: '',
+    enable_typo_search: true,
+    aliases: '5090 FE',
+    aspect_filter: '',
+    exclude_keywords: '',
+    ntfy_topic: 'ebay-gpus',
+    enabled: true,
+    seeded: true,
+    created_at: '2026-12-04T00:00:00Z',
+  };
 
+  assert.equal(countWatchSubqueries(typoWatch, true), 1);
+  assert.equal(countWatchSubqueries(typoWatch, false), 2);
 
+  // At 60s (1,440 polls/day): 1,440 merged vs 2,880 split
+  assert.equal(
+    estimateDailyApiCalls([typoWatch], 60, { mergeNormalAndTypo: true, batchSameMarketplace: false }),
+    1440
+  );
+  assert.equal(
+    estimateDailyApiCalls([typoWatch], 60, { mergeNormalAndTypo: false, batchSameMarketplace: false }),
+    2880
+  );
+});
+
+test('extractDominantCategoryId resolves eBay dominant leaf category from refinement or itemSummaries fallback', () => {
+  assert.equal(
+    extractDominantCategoryId({
+      refinement: {
+        dominantCategoryId: '27386',
+        categoryDistributions: [
+          { categoryId: '177', matchCount: 500 },
+          { categoryId: '27386', matchCount: 2400 },
+        ],
+      },
+    }),
+    '27386'
+  );
+
+  // Fallback to highest matchCount in categoryDistributions
+  assert.equal(
+    extractDominantCategoryId({
+      refinement: {
+        categoryDistributions: [
+          { categoryId: '177', matchCount: 40 },
+          { categoryId: '27386', matchCount: 320 },
+        ],
+      },
+    }),
+    '27386'
+  );
+
+  // Fallback to itemSummaries[0].leafCategoryIds
+  assert.equal(
+    extractDominantCategoryId({
+      itemSummaries: [{ leafCategoryIds: ['27386'] }],
+    }),
+    '27386'
+  );
+
+  assert.equal(extractDominantCategoryId({}), '');
+
+  // Verify normalizeEbayItem captures leafCategoryIds as well as categories
+  const norm = normalizeEbayItem(
+    {
+      itemId: 'v1|999|0',
+      title: 'ZOTAC RTX 5090',
+      leafCategoryIds: ['27386'],
+      categories: [{ categoryId: '175673' }],
+    },
+    'Normal',
+    'EBAY_GB'
+  );
+  assert.deepEqual(norm.categoryIds, ['27386', '175673']);
+});

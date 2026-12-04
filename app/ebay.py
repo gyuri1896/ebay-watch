@@ -609,15 +609,78 @@ def format_aspect_filter(category_ids: str | None, aspect_filter: str | None) ->
     return f"categoryId:{cats[0]},{af}"
 
 
-def count_watch_subqueries(watch: dict[str, Any]) -> int:
-    """Return how many Browse API calls one poll cycle makes (Option 1 merges Normal+Typo)."""
+def extract_dominant_category_id(payload: Any) -> str:
+    """Extract eBay's auto-predicted dominant leaf category ID from a Browse API response."""
+    if not isinstance(payload, dict):
+        return ""
+
+    refinement = payload.get("refinement")
+    if isinstance(refinement, dict):
+        dom = str(refinement.get("dominantCategoryId") or "").strip()
+        if dom.isdigit():
+            return dom
+
+        dists = refinement.get("categoryDistributions")
+        if isinstance(dists, list):
+            best_id = ""
+            best_count = -1
+            for dist in dists:
+                if not isinstance(dist, dict):
+                    continue
+                cid = str(dist.get("categoryId") or "").strip()
+                if not cid.isdigit():
+                    continue
+                try:
+                    count = int(dist.get("matchCount") or 0)
+                except (TypeError, ValueError):
+                    count = 0
+                if not best_id or count > best_count:
+                    best_id = cid
+                    best_count = count
+            if best_id:
+                return best_id
+
+    summaries = payload.get("itemSummaries")
+    if isinstance(summaries, list) and summaries and isinstance(summaries[0], dict):
+        first = summaries[0]
+        leaf_ids = first.get("leafCategoryIds")
+        if isinstance(leaf_ids, list):
+            for raw_cid in leaf_ids:
+                cid = str(raw_cid or "").strip()
+                if cid.isdigit():
+                    return cid
+        cats = first.get("categories")
+        if isinstance(cats, list):
+            for cat in cats:
+                if isinstance(cat, dict):
+                    cid = str(cat.get("categoryId") or "").strip()
+                    if cid.isdigit():
+                        return cid
+
+    return ""
+
+
+def count_watch_subqueries(
+    watch: dict[str, Any], merge_normal_and_typo: bool = True
+) -> int:
+    """Return how many Browse API calls one unbatched poll cycle makes for a watch."""
     calls = 0
-    if build_merged_keyword_query(
-        watch.get("query") or "",
-        bool(watch.get("enable_typo_search")),
-        watch.get("aliases"),
-    ):
-        calls += 1
+    if merge_normal_and_typo:
+        if build_merged_keyword_query(
+            watch.get("query") or "",
+            bool(watch.get("enable_typo_search")),
+            watch.get("aliases"),
+        ):
+            calls += 1
+    else:
+        if (watch.get("query") or "").strip():
+            calls += 1
+        if build_typo_alias_query(
+            watch.get("query") or "",
+            bool(watch.get("enable_typo_search")),
+            watch.get("aliases"),
+        ):
+            calls += 1
     if format_aspect_filter(watch.get("category_ids"), watch.get("aspect_filter")):
         calls += 1
     return calls
@@ -721,6 +784,7 @@ def compute_scheduled_polls_per_day(
 def estimate_daily_api_calls(
     watches: list[dict[str, Any]],
     poll_interval_seconds: int,
+    merge_normal_and_typo: bool = True,
     batch_same_marketplace: bool = False,
     aspect_poll_every_n_cycles: int = 1,
     schedule_profiles: list[dict[str, Any]] | None = None,
@@ -746,8 +810,19 @@ def estimate_daily_api_calls(
     ]
     if batch_same_marketplace:
         keyword_calls = len(build_marketplace_batch_chunks(keyword_watches))
-    else:
+    elif merge_normal_and_typo:
         keyword_calls = len(keyword_watches)
+    else:
+        keyword_calls = 0
+        for w in enabled_watches:
+            if (w.get("query") or "").strip():
+                keyword_calls += 1
+            if build_typo_alias_query(
+                w.get("query") or "",
+                bool(w.get("enable_typo_search")),
+                w.get("aliases"),
+            ):
+                keyword_calls += 1
 
     aspect_watches = sum(
         1
@@ -780,12 +855,20 @@ def normalize_item(raw: dict[str, Any], match_source: str) -> dict[str, Any]:
     if thumbnail.startswith("http://i.ebayimg.com/"):
         thumbnail = "https://" + thumbnail[len("http://"):]
 
-    raw_cats = raw.get("categories") or []
-    category_ids = [
-        str(c.get("categoryId")).strip()
-        for c in raw_cats
-        if isinstance(c, dict) and c.get("categoryId")
-    ]
+    category_ids_list: list[str] = []
+    seen_cats: set[str] = set()
+    for raw_leaf in (raw.get("leafCategoryIds") or []):
+        cid = str(raw_leaf or "").strip()
+        if cid and cid not in seen_cats:
+            seen_cats.add(cid)
+            category_ids_list.append(cid)
+    for c in (raw.get("categories") or []):
+        if isinstance(c, dict) and c.get("categoryId"):
+            cid = str(c.get("categoryId")).strip()
+            if cid and cid not in seen_cats:
+                seen_cats.add(cid)
+                category_ids_list.append(cid)
+    category_ids = category_ids_list
 
     return {
         "itemId": str(raw.get("itemId") or ""),
@@ -941,6 +1024,7 @@ class EbayBrowseClient:
             limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
         )
         self._api_call_timestamps: deque[float] = deque()
+        self._dominant_category_cache: dict[tuple[str, str], tuple[str, float]] = {}
 
     async def close(self) -> None:
         await self._http.aclose()
@@ -1011,13 +1095,13 @@ class EbayBrowseClient:
             logger.info("ebay_oauth_token_refreshed expires_in=%ss", expires_in)
             return self._access_token
 
-    async def _browse_search_request(
+    async def _browse_search_payload(
         self,
         marketplace_id: str,
         params: dict[str, Any],
         max_retries: int = 3,
-    ) -> list[dict[str, Any]]:
-        """Execute a single Browse API request with exponential backoff on 429/5xx."""
+    ) -> dict[str, Any]:
+        """Execute a single Browse API request and return the full JSON payload."""
         mp = get_marketplace(marketplace_id)
         attempt = 0
 
@@ -1088,7 +1172,46 @@ class EbayBrowseClient:
                 resp.raise_for_status()
 
             data = resp.json()
-            return list(data.get("itemSummaries") or [])
+            return data if isinstance(data, dict) else {}
+
+    async def _browse_search_request(
+        self,
+        marketplace_id: str,
+        params: dict[str, Any],
+        max_retries: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Execute a single Browse API request and return itemSummaries."""
+        data = await self._browse_search_payload(marketplace_id, params, max_retries=max_retries)
+        return list(data.get("itemSummaries") or [])
+
+    async def resolve_dominant_category_id(self, marketplace_id: str, query: str) -> str:
+        """Resolve and cache (24h) the dominant leaf category eBay selects for a plain query."""
+        cleaned = _normalize_whitespace(query)
+        if not cleaned:
+            return ""
+        mp_id = get_marketplace(marketplace_id).id
+        cache_key = (mp_id, cleaned.lower())
+        now = time.time()
+        cached = self._dominant_category_cache.get(cache_key)
+        if cached and cached[1] > now:
+            return cached[0]
+
+        try:
+            payload = await self._browse_search_payload(
+                mp_id,
+                {
+                    "q": cleaned,
+                    "limit": 1,
+                    "fieldgroups": "CATEGORY_REFINEMENTS,ASPECT_REFINEMENTS",
+                },
+                max_retries=1,
+            )
+            category_id = extract_dominant_category_id(payload)
+            ttl = 86400.0 if category_id else 3600.0
+            self._dominant_category_cache[cache_key] = (category_id, now + ttl)
+            return category_id
+        except Exception:
+            return ""
 
     async def search_watch(
         self,
@@ -1096,8 +1219,9 @@ class EbayBrowseClient:
         limit: int = 20,
         include_keyword: bool = True,
         include_aspect: bool = True,
+        merge_normal_and_typo: bool = True,
     ) -> dict[str, Any]:
-        """Run Option 1 merged Normal+Typo/Alias (1 API call) & optional Aspect search."""
+        """Run Normal, Typo/Alias (merged or split per Option 1), and optional Aspect search."""
         marketplace_id = watch.get("marketplace_id") or "EBAY_GB"
         query = (watch.get("query") or "").strip()
         category_ids = (watch.get("category_ids") or "").strip()
@@ -1117,24 +1241,38 @@ class EbayBrowseClient:
         requested_limit = max(1, min(200, int(limit)))
         generated_typo_query = build_typo_alias_query(query, enable_typo, aliases)
         merged_keyword_query = build_merged_keyword_query(query, enable_typo, aliases)
-        has_merged_multi = bool(query and generated_typo_query)
+        has_both_normal_and_typo = bool(query and generated_typo_query)
+        use_merged_call = bool(merge_normal_and_typo and has_both_normal_and_typo)
         raw_fetch_limit = min(
-            100 if has_merged_multi else 60,
-            max(requested_limit, requested_limit * (4 if has_merged_multi else 3)),
+            100 if use_merged_call else 60,
+            max(requested_limit, requested_limit * (4 if use_merged_call else 3)),
         )
 
-        base_params: dict[str, Any] = {
+        cleaned_cats = ",".join(
+            c.strip() for c in category_ids.split(",") if c.strip().isdigit()
+        )
+        inferred_cat = ""
+        if not cleaned_cats and include_keyword and generated_typo_query and query:
+            inferred_cat = await self.resolve_dominant_category_id(marketplace_id, query)
+        effective_cats_for_or = cleaned_cats or inferred_cat
+
+        base_plain_params: dict[str, Any] = {
             "sort": "newlyListed",
             "limit": raw_fetch_limit,
         }
-        if category_ids:
-            cleaned_cats = ",".join(
-                c.strip() for c in category_ids.split(",") if c.strip().isdigit()
-            )
-            if cleaned_cats:
-                base_params["category_ids"] = cleaned_cats
+        if cleaned_cats:
+            base_plain_params["category_ids"] = cleaned_cats
         if browse_filter:
-            base_params["filter"] = browse_filter
+            base_plain_params["filter"] = browse_filter
+
+        base_or_params: dict[str, Any] = {
+            "sort": "newlyListed",
+            "limit": raw_fetch_limit,
+        }
+        if effective_cats_for_or:
+            base_or_params["category_ids"] = effective_cats_for_or
+        if browse_filter:
+            base_or_params["filter"] = browse_filter
 
         formatted_aspect = format_aspect_filter(category_ids, aspect_filter_raw)
 
@@ -1144,54 +1282,82 @@ class EbayBrowseClient:
         executed_strategies: list[str] = []
         api_calls_used = 0
 
-        if include_keyword and merged_keyword_query:
-            if query:
-                executed_strategies.append("Normal")
-            if generated_typo_query:
-                executed_strategies.append("Typo/Alias")
-            api_calls_used += 1
-            raw_items = await self._browse_search_request(
-                marketplace_id, {**base_params, "q": merged_keyword_query}
-            )
-            default_source = "Normal" if query else "Typo/Alias"
-            normalized = [normalize_item(item, default_source) for item in raw_items]
-            relevant, irrelevant_dropped = classify_and_filter_keyword_items(
-                normalized, query, enable_typo, aliases
-            )
-            filtered, exclude_dropped = apply_exclude_filter(relevant, exclude_keywords)
-            total_excluded += irrelevant_dropped + exclude_dropped
-            for item in filtered:
+        def _append_unique(items_to_add: list[dict[str, Any]]) -> None:
+            for item in items_to_add:
                 item_id = item["itemId"]
                 if not item_id or item_id in seen_ids:
                     continue
                 seen_ids.add(item_id)
                 combined_raw.append(item)
 
+        if include_keyword:
+            if use_merged_call and merged_keyword_query:
+                executed_strategies.extend(["Normal", "Typo/Alias"])
+                api_calls_used += 1
+                raw_items = await self._browse_search_request(
+                    marketplace_id, {**base_or_params, "q": merged_keyword_query}
+                )
+                normalized = [normalize_item(item, "Normal") for item in raw_items]
+                relevant, irrelevant_dropped = classify_and_filter_keyword_items(
+                    normalized, query, enable_typo, aliases
+                )
+                filtered, exclude_dropped = apply_exclude_filter(relevant, exclude_keywords)
+                total_excluded += irrelevant_dropped + exclude_dropped
+                _append_unique(filtered)
+            else:
+                if query:
+                    executed_strategies.append("Normal")
+                    api_calls_used += 1
+                    raw_items = await self._browse_search_request(
+                        marketplace_id, {**base_plain_params, "q": query}
+                    )
+                    normalized = [normalize_item(item, "Normal") for item in raw_items]
+                    relevant, irrelevant_dropped = classify_and_filter_keyword_items(
+                        normalized, query, False, ""
+                    )
+                    filtered, exclude_dropped = apply_exclude_filter(
+                        relevant, exclude_keywords
+                    )
+                    total_excluded += irrelevant_dropped + exclude_dropped
+                    _append_unique(filtered)
+
+                if generated_typo_query:
+                    executed_strategies.append("Typo/Alias")
+                    api_calls_used += 1
+                    raw_items = await self._browse_search_request(
+                        marketplace_id, {**base_or_params, "q": generated_typo_query}
+                    )
+                    normalized = [normalize_item(item, "Typo/Alias") for item in raw_items]
+                    relevant, irrelevant_dropped = classify_and_filter_keyword_items(
+                        normalized, query, enable_typo, aliases
+                    )
+                    filtered, exclude_dropped = apply_exclude_filter(
+                        relevant, exclude_keywords
+                    )
+                    total_excluded += irrelevant_dropped + exclude_dropped
+                    _append_unique(filtered)
+
         if include_aspect and formatted_aspect:
             executed_strategies.append("Hidden/Aspect")
             api_calls_used += 1
-            aspect_params = {**base_params, "aspect_filter": formatted_aspect}
+            aspect_params = {**base_plain_params, "aspect_filter": formatted_aspect}
             aspect_params.pop("q", None)
             raw_items = await self._browse_search_request(marketplace_id, aspect_params)
             normalized = [normalize_item(item, "Hidden/Aspect") for item in raw_items]
             filtered, exclude_dropped = apply_exclude_filter(normalized, exclude_keywords)
             total_excluded += exclude_dropped
-            for item in filtered:
-                item_id = item["itemId"]
-                if not item_id or item_id in seen_ids:
-                    continue
-                seen_ids.add(item_id)
-                combined_raw.append(item)
+            _append_unique(filtered)
 
         return {
             "items": combined_raw[:requested_limit],
             "generated_typo_query": (
                 (merged_keyword_query or "")
-                if has_merged_multi
+                if use_merged_call
                 else (generated_typo_query or "")
             ),
             "formatted_aspect_filter": formatted_aspect or "",
             "browse_filter": browse_filter or "",
+            "inferred_category_id": inferred_cat,
             "strategies_executed": executed_strategies,
             "excluded_count": total_excluded,
             "api_calls_used": api_calls_used,

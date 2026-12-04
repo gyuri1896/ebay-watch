@@ -117,18 +117,43 @@ export function PreviewPanel({ preview, isLoading, error }: PreviewPanelProps) {
         </div>
       ) : (
         <div className="mt-4 space-y-4">
-          {(preview.generated_typo_query || preview.browse_filter || preview.formatted_aspect_filter) && (
+          {(preview.generated_typo_query || preview.browse_filter || preview.formatted_aspect_filter || preview.inferred_category_id) && (
             <div className="p-3.5 rounded-lg bg-[#0B0F17] border border-slate-800 space-y-2.5 text-xs">
               {preview.generated_typo_query && (
                 <div>
                   <span className="text-slate-400 block mb-0.5">
-                    Generated Typo/Alias <code className="font-mono text-amber-300">q</code> String (1 API Call)
+                    {preview.strategies_executed.includes('Normal') &&
+                    preview.strategies_executed.includes('Typo/Alias') &&
+                    preview.api_calls_used ===
+                      (preview.strategies_executed.includes('Hidden/Aspect') ? 2 : 1) ? (
+                      <>
+                        Merged Normal + Typo/Alias <code className="font-mono text-amber-300">q</code> String (1 API Call)
+                      </>
+                    ) : (
+                      <>
+                        Generated Typo/Alias <code className="font-mono text-amber-300">q</code> String (Separate Call)
+                      </>
+                    )}
                   </span>
                   <code
                     data-testid="generated-typo-query"
                     className="block font-mono text-amber-200 break-all"
                   >
                     {preview.generated_typo_query}
+                  </code>
+                </div>
+              )}
+
+              {preview.inferred_category_id && (
+                <div>
+                  <span className="text-slate-400 block mb-0.5">
+                    Auto-Predicted <code className="font-mono text-sky-300">category_ids</code> (matches eBay default category narrowing)
+                  </span>
+                  <code
+                    data-testid="inferred-category-id"
+                    className="block font-mono text-sky-200"
+                  >
+                    {preview.inferred_category_id}
                   </code>
                 </div>
               )}

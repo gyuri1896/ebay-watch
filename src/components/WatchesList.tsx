@@ -9,6 +9,7 @@ interface WatchesListProps {
   watches: WatchConfig[];
   isLoading: boolean;
   editingId: number | null;
+  mergeNormalAndTypo?: boolean;
   onRefresh: () => void;
   onEdit: (watch: WatchConfig) => void;
   onToggleEnabled: (watch: WatchConfig) => void;
@@ -20,6 +21,7 @@ export function WatchesList({
   watches,
   isLoading,
   editingId,
+  mergeNormalAndTypo = true,
   onRefresh,
   onEdit,
   onToggleEnabled,
@@ -68,7 +70,7 @@ export function WatchesList({
             const hasHiddenGem = Boolean(
               watch.enable_typo_search || watch.aliases.trim() || watch.aspect_filter.trim()
             );
-            const callsPerPoll = countWatchSubqueries(watch);
+            const callsPerPoll = countWatchSubqueries(watch, mergeNormalAndTypo);
             const priceRange =
               watch.min_price !== null || watch.max_price !== null
                 ? `${watch.min_price !== null ? `${mp.symbol}${watch.min_price}` : 'Any'} – ${

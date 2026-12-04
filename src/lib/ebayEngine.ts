@@ -80,6 +80,7 @@ export interface PreviewResponse {
   generated_typo_query: string;
   formatted_aspect_filter: string;
   browse_filter: string;
+  inferred_category_id?: string;
   strategies_executed: MatchSource[];
   excluded_count: number;
   api_calls_used: number;
@@ -107,6 +108,7 @@ export interface PollScheduleProfile {
 }
 
 export interface AppSettings {
+  merge_normal_and_typo: boolean;
   batch_same_marketplace: boolean;
   aspect_poll_every_n_cycles: number;
   schedule_timezone: string;
@@ -117,6 +119,7 @@ export interface AppSettings {
 }
 
 export interface AppSettingsInput {
+  merge_normal_and_typo: boolean;
   batch_same_marketplace: boolean;
   aspect_poll_every_n_cycles: number;
   schedule_timezone: string;
@@ -154,6 +157,7 @@ export interface ServerStatus {
   poller_running: boolean;
   poll_interval_seconds: number;
   active_profile_name?: string;
+  merge_normal_and_typo?: boolean;
   batch_same_marketplace?: boolean;
   aspect_poll_every_n_cycles?: number;
   quota_check_interval_seconds: number;
@@ -459,6 +463,63 @@ export function formatAspectFilter(categoryIds: string, aspectFilter: string): s
   if (cats.length === 0 || !af) return '';
   if (af.toLowerCase().startsWith('categoryid:')) return af;
   return `categoryId:${cats[0]},${af}`;
+}
+
+/**
+ * Extract eBay's auto-predicted dominant leaf category ID from a Browse API
+ * search payload (`refinement.dominantCategoryId`, `categoryDistributions`, or
+ * `itemSummaries[0].leafCategoryIds`). Used so merged OR-queries keep the same
+ * category narrowing eBay applies to plain single-term queries.
+ */
+export function extractDominantCategoryId(payload: unknown): string {
+  if (!payload || typeof payload !== 'object') return '';
+  const data = payload as {
+    refinement?: {
+      dominantCategoryId?: unknown;
+      categoryDistributions?: Array<{ categoryId?: unknown; matchCount?: unknown }>;
+    };
+    itemSummaries?: Array<{
+      leafCategoryIds?: unknown[];
+      categories?: Array<{ categoryId?: unknown }>;
+    }>;
+  };
+
+  const dom = String(data.refinement?.dominantCategoryId ?? '').trim();
+  if (/^\d+$/.test(dom)) return dom;
+
+  const dists = Array.isArray(data.refinement?.categoryDistributions)
+    ? data.refinement!.categoryDistributions
+    : [];
+  let bestId = '';
+  let bestCount = -1;
+  for (const d of dists) {
+    const cid = String(d?.categoryId ?? '').trim();
+    if (!/^\d+$/.test(cid)) continue;
+    const count = Number(d?.matchCount ?? 0);
+    if (!bestId || (Number.isFinite(count) && count > bestCount)) {
+      bestId = cid;
+      bestCount = Number.isFinite(count) ? count : 0;
+    }
+  }
+  if (bestId) return bestId;
+
+  const firstItem = Array.isArray(data.itemSummaries) ? data.itemSummaries[0] : undefined;
+  if (firstItem) {
+    if (Array.isArray(firstItem.leafCategoryIds)) {
+      for (const rawCid of firstItem.leafCategoryIds) {
+        const cid = String(rawCid ?? '').trim();
+        if (/^\d+$/.test(cid)) return cid;
+      }
+    }
+    if (Array.isArray(firstItem.categories)) {
+      for (const cat of firstItem.categories) {
+        const cid = String(cat?.categoryId ?? '').trim();
+        if (/^\d+$/.test(cid)) return cid;
+      }
+    }
+  }
+
+  return '';
 }
 
 function escapeRegex(text: string): string {
@@ -809,18 +870,29 @@ export function deduplicateListings(items: PreviewItem[]): PreviewItem[] {
 }
 
 /**
- * Option 1 merges Normal + Typo/Alias into 1 single Browse API call per watch.
- * Keyword-less Aspect search remains 1 separate call when configured.
+ * Count how many Browse API calls one unbatched poll cycle makes for a watch.
+ * When mergeNormalAndTypo is enabled (Option 1), Normal + Typo/Alias share 1 call.
+ * When disabled, Normal and Typo/Alias run as 2 separate calls.
  */
 export function countWatchSubqueries(
   watch: Pick<
     WatchConfig,
     'query' | 'enable_typo_search' | 'aliases' | 'category_ids' | 'aspect_filter'
-  >
+  >,
+  mergeNormalAndTypo = true
 ): number {
   let calls = 0;
-  if (buildMergedKeywordQuery(watch.query, watch.enable_typo_search, watch.aliases)) {
-    calls += 1;
+  if (mergeNormalAndTypo) {
+    if (buildMergedKeywordQuery(watch.query, watch.enable_typo_search, watch.aliases)) {
+      calls += 1;
+    }
+  } else {
+    if ((watch.query || '').trim()) {
+      calls += 1;
+    }
+    if (buildTypoAliasQuery(watch.query, watch.enable_typo_search, watch.aliases)) {
+      calls += 1;
+    }
   }
   if (formatAspectFilter(watch.category_ids, watch.aspect_filter)) {
     calls += 1;
@@ -961,6 +1033,7 @@ export function computeScheduledPollsPerDay(
 }
 
 export interface DailyCallEstimateOptions {
+  mergeNormalAndTypo?: boolean;
   batchSameMarketplace?: boolean;
   aspectPollEveryNCycles?: number;
   scheduleProfiles?: PollScheduleProfile[];
@@ -979,6 +1052,7 @@ export function estimateDailyApiCalls(
     pollIntervalSeconds
   );
   const aspectDivisor = Math.max(1, Math.round(options.aspectPollEveryNCycles ?? 1));
+  const mergeNormalAndTypo = options.mergeNormalAndTypo !== false;
 
   let keywordCallsPerCycle = 0;
   if (options.batchSameMarketplace) {
@@ -986,10 +1060,17 @@ export function estimateDailyApiCalls(
       Boolean(buildMergedKeywordQuery(w.query, w.enable_typo_search, w.aliases))
     );
     keywordCallsPerCycle = buildMarketplaceBatchChunks(keywordWatches).length;
-  } else {
+  } else if (mergeNormalAndTypo) {
     keywordCallsPerCycle = enabledWatches.filter((w) =>
       Boolean(buildMergedKeywordQuery(w.query, w.enable_typo_search, w.aliases))
     ).length;
+  } else {
+    for (const w of enabledWatches) {
+      if ((w.query || '').trim()) keywordCallsPerCycle += 1;
+      if (buildTypoAliasQuery(w.query, w.enable_typo_search, w.aliases)) {
+        keywordCallsPerCycle += 1;
+      }
+    }
   }
 
   const aspectWatchesCount = enabledWatches.filter((w) =>

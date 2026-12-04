@@ -98,6 +98,7 @@
       <nav aria-label="Primary navigation" class="flex items-center gap-5 text-xs sm:text-sm font-medium">
         <button id="navMonitorBtn" type="button" class="py-4 border-b-2 border-sky-500 text-white transition-colors whitespace-nowrap">Monitor</button>
         <button id="navSettingsBtn" type="button" class="py-4 border-b-2 border-transparent text-slate-400 hover:text-slate-100 transition-colors whitespace-nowrap">Settings</button>
+        <button id="navManualBtn" type="button" class="py-4 border-b-2 border-transparent text-slate-400 hover:text-slate-100 transition-colors whitespace-nowrap">Manual</button>
       </nav>
     </div>
   </header>
@@ -390,9 +391,15 @@
           <span id="previewMeta" class="text-xs font-mono tabular-nums text-slate-400"></span>
         </div>
 
-        <div id="generatedQueryBox" class="hidden mt-4 p-3 rounded-lg bg-[#0B0F17] border border-slate-800">
-          <div class="text-xs text-slate-400 mb-1">Generated eBay Typo/Alias <code class="font-mono text-amber-300">q</code> String</div>
-          <code id="generatedQueryText" class="block text-xs font-mono text-amber-200 break-all"></code>
+        <div id="generatedQueryBox" class="hidden mt-4 p-3 rounded-lg bg-[#0B0F17] border border-slate-800 space-y-2">
+          <div>
+            <div class="text-xs text-slate-400 mb-1">Generated eBay Typo/Alias <code class="font-mono text-amber-300">q</code> String</div>
+            <code id="generatedQueryText" class="block text-xs font-mono text-amber-200 break-all"></code>
+          </div>
+          <div id="inferredCategoryRow" class="hidden pt-1 border-t border-slate-800/80">
+            <span class="text-xs text-slate-400">Auto-Predicted <code class="font-mono text-sky-300">category_ids</code>: </span>
+            <code id="inferredCategoryText" class="text-xs font-mono text-sky-200"></code>
+          </div>
         </div>
 
         <div id="previewResults" class="mt-4 space-y-3">
@@ -485,7 +492,7 @@
           </div>
           <div class="p-3.5 rounded-lg bg-[#0B0F17] border border-slate-800 text-xs text-slate-300 space-y-0.5">
             <span class="text-[11px] text-slate-400 block mb-1">Active API Optimizations</span>
-            <div><span class="text-emerald-400 font-medium">Option 1:</span> Normal + Typo/Alias merged (1 call)</div>
+            <div id="settingsOpt1Summary"><span class="text-emerald-400 font-medium">Option 1:</span> Normal + Typo/Alias merged (1 call)</div>
             <div id="settingsOpt2Summary"><span class="text-slate-400 font-medium">Option 2:</span> Marketplace batching OFF</div>
             <div id="settingsOpt3Summary"><span class="text-amber-300 font-medium">Option 3:</span> Aspect sub-query every 3 cycles</div>
           </div>
@@ -500,12 +507,14 @@
             <p class="text-xs text-slate-400 mt-0.5">Cut daily Browse API calls while preserving fast new-listing detection.</p>
           </div>
 
-          <div class="p-4 rounded-lg bg-[#0B0F17] border border-slate-800 space-y-1.5">
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-sm font-medium text-white">Merged Normal + Typo/Alias Query</span>
-              <span class="text-[11px] font-mono font-semibold text-emerald-400">ALWAYS ON</span>
-            </div>
-            <p class="text-xs text-slate-400 leading-relaxed">Combines primary query, auto-typos, and aliases into 1 single Browse API OR-query (<code class="font-mono text-slate-300">limit=100</code>) and tags Normal vs Typo/Alias locally.</p>
+          <div class="p-4 rounded-lg bg-[#0B0F17] border border-slate-800 space-y-2">
+            <label for="settingMergeNormalTypo" class="flex items-start justify-between gap-3 cursor-pointer">
+              <div>
+                <span class="text-sm font-medium text-white block">Merge Normal + Typo/Alias Query (Optional)</span>
+                <span class="text-xs text-slate-400 block mt-0.5 leading-relaxed">Combines primary query, auto-typos, and aliases into 1 single Browse API OR-query (<code class="font-mono text-slate-300">limit=100</code>) and tags Normal vs Typo/Alias locally (50% fewer calls). Uncheck to run plain native Normal search and Typo/Alias as 2 separate calls.</span>
+              </div>
+              <input id="settingMergeNormalTypo" type="checkbox" checked class="mt-1 w-4 h-4 rounded border-slate-600 bg-[#0B0F17] accent-emerald-500 shrink-0" />
+            </label>
           </div>
 
           <div class="p-4 rounded-lg bg-[#0B0F17] border border-slate-800 space-y-2">
@@ -554,6 +563,104 @@
         </section>
       </div>
     </form>
+
+    <!-- User Manual View -->
+    <section id="manualView" class="hidden grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      <aside class="lg:col-span-3 lg:sticky lg:top-6 bg-[#111827] border border-slate-800 rounded-xl p-5 space-y-4">
+        <div class="pb-3 border-b border-slate-800">
+          <h1 class="text-base font-semibold text-white tracking-tight">User Manual</h1>
+          <p class="text-xs text-slate-400 mt-1 leading-relaxed">Complete guide to watches, typo &amp; category logic, quota optimizers, schedules, and Docker env vars.</p>
+        </div>
+        <nav aria-label="Manual contents" class="flex flex-col gap-1 text-xs">
+          <a href="#m-quickstart" class="px-3 py-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800/60">01. Quick Start &amp; Workflow</a>
+          <a href="#m-fields" class="px-3 py-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800/60">02. Watch Fields &amp; Filters</a>
+          <a href="#m-hiddengem" class="px-3 py-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800/60">03. Typo &amp; Hidden Gem Engine</a>
+          <a href="#m-optimizers" class="px-3 py-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800/60">04. API Quota Optimizers</a>
+          <a href="#m-schedules" class="px-3 py-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800/60">05. Polling Schedules</a>
+          <a href="#m-engine" class="px-3 py-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800/60">06. Poller, Quota &amp; SQLite</a>
+          <a href="#m-env" class="px-3 py-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800/60">07. Environment Variables</a>
+        </nav>
+      </aside>
+
+      <div class="lg:col-span-9 bg-[#111827] border border-slate-800 rounded-xl divide-y divide-slate-800 text-xs text-slate-300 leading-relaxed">
+        <div id="m-quickstart" class="p-6 sm:p-8 space-y-3 scroll-mt-6">
+          <h2 class="text-lg font-semibold text-white">01. Quick Start &amp; Core Workflow</h2>
+          <p class="text-slate-400">eBay Watch polls eBay's Production Browse API for newly listed items and delivers instant push alerts (with thumbnails, auction bid counts, and direct links) through your self-hosted ntfy server.</p>
+          <ul class="list-disc pl-5 space-y-1.5">
+            <li><strong class="text-white">Preview Safely:</strong> Click <em>Preview Results</em> in Monitor to inspect live matches, list dates, generated OR-queries, and auto-predicted categories without saving to SQLite or sending alerts.</li>
+            <li><strong class="text-white">Silent First-Poll Seeding:</strong> Saving a watch records up to 50 existing item IDs silently on its first cycle so old listings never flood your phone.</li>
+            <li><strong class="text-white">Instant Alerts:</strong> Every new unseen item ID triggers a Priority 4 UTF-8 ntfy notification tagged <code class="font-mono text-sky-300">[Normal]</code>, <code class="font-mono text-amber-300">[Typo/Alias]</code>, or <code class="font-mono text-emerald-300">[Hidden/Aspect]</code>.</li>
+            <li><strong class="text-white">Editing Criteria:</strong> Editing query, region, category, typo, alias, or aspect fields automatically re-seeds the watch silently.</li>
+          </ul>
+        </div>
+
+        <div id="m-fields" class="p-6 sm:p-8 space-y-3 scroll-mt-6">
+          <h2 class="text-lg font-semibold text-white">02. Watch Fields &amp; Filters Reference</h2>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse">
+              <thead><tr class="border-b border-slate-800 text-slate-400"><th class="py-2 pr-4">Field</th><th class="py-2 pr-4">Example</th><th class="py-2">Behavior</th></tr></thead>
+              <tbody class="divide-y divide-slate-800/70">
+                <tr><td class="py-2 pr-4 text-white font-medium">eBay Region</td><td class="py-2 pr-4 font-mono text-sky-300">EBAY_GB</td><td class="py-2">Sets marketplace header and auto-injects matching <code class="font-mono">priceCurrency</code> (GBP/USD/EUR/AUD/CAD).</td></tr>
+                <tr><td class="py-2 pr-4 text-white font-medium">Min / Max Price</td><td class="py-2 pr-4 font-mono">500 – 2500</td><td class="py-2">Filters Buy It Now price and Auction <code class="font-mono">currentBidPrice</code> in the region's currency.</td></tr>
+                <tr><td class="py-2 pr-4 text-white font-medium">Category IDs</td><td class="py-2 pr-4 font-mono">27386</td><td class="py-2">Comma-separated numeric IDs (e.g. <code class="font-mono">27386</code> Graphics Cards, <code class="font-mono">177</code> Laptops). Overrides auto-predicted category.</td></tr>
+                <tr><td class="py-2 pr-4 text-white font-medium">Condition IDs</td><td class="py-2 pr-4 font-mono">1000,3000</td><td class="py-2"><code class="font-mono">1000</code> New, <code class="font-mono">1500</code> Open Box, <code class="font-mono">2000/2500</code> Refurbished, <code class="font-mono">3000</code> Used, <code class="font-mono">7000</code> For Parts.</td></tr>
+                <tr><td class="py-2 pr-4 text-white font-medium">Buying Options</td><td class="py-2 pr-4 font-mono">FIXED_PRICE, AUCTION</td><td class="py-2">Supports Buy It Now and Auction (reads <code class="font-mono">currentBidPrice</code> + <code class="font-mono">bidCount</code>).</td></tr>
+                <tr><td class="py-2 pr-4 text-white font-medium">Exclude Keywords</td><td class="py-2 pr-4 font-mono">faulty, box only</td><td class="py-2">Case-insensitive phrases dropped locally before deduplication and alerts.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="m-hiddengem" class="p-6 sm:p-8 space-y-3 scroll-mt-6">
+          <h2 class="text-lg font-semibold text-white">03. Hidden Gem &amp; Typo Hunter Engine</h2>
+          <p><strong class="text-white">Anchored Auto-Typos:</strong> Generates joined/hyphenated variants (<code class="font-mono text-amber-200">RTX5090</code>, <code class="font-mono text-amber-200">RTX-5090</code>), character swaps (<code class="font-mono text-amber-200">"TRX 5090"</code>, <code class="font-mono text-amber-200">"RXT 5090"</code>), and <code class="font-mono">0/O</code> swaps anchored to the full phrase—never bare noise tokens.</p>
+          <p><strong class="text-white">Local Title Relevance Guard:</strong> Drops fuzzy eBay results that don't actually match your query, typo variants, or custom aliases/MPNs.</p>
+          <p><strong class="text-white">Auto-Predicted Dominant Category ID (24h Cache):</strong> Plain eBay searches auto-narrow to the dominant category (e.g. Graphics Cards <code class="font-mono text-sky-300">27386</code>), whereas OR-queries <code class="font-mono">(term1,term2,...)</code> disable eBay's automatic category narrowing. When Category IDs is blank, the app runs 1 cached <code class="font-mono">limit=1</code> refinement lookup per 24 hours to lock eBay's dominant category automatically so laptops and other categories don't leak in.</p>
+          <p><strong class="text-white">Keyword-less Aspect Search:</strong> Pair Category IDs with an Aspect Filter (e.g. <code class="font-mono text-emerald-300">Chipset Manufacturer:{NVIDIA}</code>) to catch listings missing model keywords in the title.</p>
+        </div>
+
+        <div id="m-optimizers" class="p-6 sm:p-8 space-y-3 scroll-mt-6">
+          <h2 class="text-lg font-semibold text-white">04. API Quota Optimizers (Settings Tab)</h2>
+          <ul class="list-disc pl-5 space-y-2">
+            <li><strong class="text-white">Option 1 — Merge Normal + Typo/Alias Query (Optional, Default ON):</strong> Combines primary query + typos + aliases into 1 single OR-query (<code class="font-mono">limit=100</code>, 50% fewer calls) and tags Normal vs Typo/Alias locally. Uncheck to run plain native Normal search and Typo/Alias as 2 separate calls.</li>
+            <li><strong class="text-white">Option 2 — Bundle Watches by eBay Region (Optional, Default OFF):</strong> Merges multiple seeded keyword watches in the same marketplace into 1 single-page <code class="font-mono">limit=200</code> call (zero pagination) using widest safe price/condition/category unions, then strictly filters each watch's exact rules locally. First-run seeding stays 1-by-1.</li>
+            <li><strong class="text-white">Option 3 — Aspect Sub-Query Frequency (Default 3×):</strong> Runs keyword-less aspect searches every Nth cycle (1×–10×) to cut aspect API usage by up to 90% while keeping keyword polls instant.</li>
+          </ul>
+        </div>
+
+        <div id="m-schedules" class="p-6 sm:p-8 space-y-3 scroll-mt-6">
+          <h2 class="text-lg font-semibold text-white">05. Time-of-Day Polling Schedules</h2>
+          <p>Create up to 12 timezone-aware time windows in SQLite (starting with <strong class="text-white">All Day (Default) 00:00–24:00 @ 60s</strong>). When windows overlap, the <strong class="text-white">shortest enabled window wins</strong>—so you can layer quiet overnight hours (e.g. <code class="font-mono">00:00–07:00 @ 300s</code>) or peak evening bursts (<code class="font-mono">18:00–22:30 @ 30s</code>) on top. Overnight windows like <code class="font-mono">23:00–06:00</code> wrap past midnight automatically.</p>
+        </div>
+
+        <div id="m-engine" class="p-6 sm:p-8 space-y-3 scroll-mt-6">
+          <h2 class="text-lg font-semibold text-white">06. Polling Engine, Real Quota Sync &amp; SQLite Hygiene</h2>
+          <ul class="list-disc pl-5 space-y-1.5">
+            <li><strong class="text-white">No-Gap newlyListed Model:</strong> Requests <code class="font-mono">sort=newlyListed</code> and deduplicates via SQLite <code class="font-mono">seen_items</code>—immune to clock drift or roundtrip latency.</li>
+            <li><strong class="text-white">Real eBay getRateLimits Quota:</strong> Polls eBay's Analytics <code class="font-mono">getRateLimits</code> endpoint hourly (free, does not spend Browse quota) and persists snapshots in SQLite so quota survives Docker restarts.</li>
+            <li><strong class="text-white">Automatic 30-Day Pruning:</strong> Hourly cleanup removes <code class="font-mono">seen_items</code> and <code class="font-mono">api_quota_snapshots</code> older than 30 days (always retaining the latest quota snapshot) so the SQLite file stays small.</li>
+            <li><strong class="text-white">Activity Logs:</strong> Last 300 events kept in memory (zero disk writes) with per-watch hit counts, strategies, latency, and latest listing snippet.</li>
+          </ul>
+        </div>
+
+        <div id="m-env" class="p-6 sm:p-8 space-y-3 scroll-mt-6">
+          <h2 class="text-lg font-semibold text-white">07. Environment Variables &amp; Docker Reference</h2>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse">
+              <thead><tr class="border-b border-slate-800 text-slate-400"><th class="py-2 pr-4">Variable</th><th class="py-2 pr-4">Default</th><th class="py-2">Purpose</th></tr></thead>
+              <tbody class="divide-y divide-slate-800/70">
+                <tr><td class="py-2 pr-4 font-mono text-sky-300">EBAY_CLIENT_ID / SECRET</td><td class="py-2 pr-4 font-mono text-slate-400">Required</td><td class="py-2">eBay Production App ID &amp; Cert ID for OAuth2 client-credentials flow.</td></tr>
+                <tr><td class="py-2 pr-4 font-mono text-sky-300">NTFY_INTERNAL_URL</td><td class="py-2 pr-4 font-mono text-slate-400">http://ntfy:80</td><td class="py-2">Internal Docker network URL for instant push publishing.</td></tr>
+                <tr><td class="py-2 pr-4 font-mono text-sky-300">NTFY_BASE_URL / TOKEN</td><td class="py-2 pr-4 font-mono text-slate-400">(optional)</td><td class="py-2">Public HTTPS ntfy URL behind Cloudflare Tunnel and Bearer auth token.</td></tr>
+                <tr><td class="py-2 pr-4 font-mono text-sky-300">QUOTA_CHECK_INTERVAL_SECONDS</td><td class="py-2 pr-4 font-mono text-slate-400">3600 (1h)</td><td class="py-2">Interval between automatic eBay <code class="font-mono">getRateLimits</code> quota checks (60–86400s).</td></tr>
+                <tr><td class="py-2 pr-4 font-mono text-sky-300">POLL_INTERVAL_SECONDS</td><td class="py-2 pr-4 font-mono text-slate-400">20 / 60</td><td class="py-2">Fallback poll interval if no enabled SQLite schedule window matches.</td></tr>
+                <tr><td class="py-2 pr-4 font-mono text-sky-300">DB_PATH / LOG_LEVEL / TZ</td><td class="py-2 pr-4 font-mono text-slate-400">/data/ebay_monitor.db</td><td class="py-2">SQLite volume path, log level, and container timezone.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <script>
@@ -711,6 +818,12 @@
       if (data.generated_typo_query) {
         $('generatedQueryBox').classList.remove('hidden');
         $('generatedQueryText').textContent = data.generated_typo_query;
+        if (data.inferred_category_id) {
+          $('inferredCategoryRow').classList.remove('hidden');
+          $('inferredCategoryText').textContent = data.inferred_category_id;
+        } else {
+          $('inferredCategoryRow').classList.add('hidden');
+        }
       } else {
         $('generatedQueryBox').classList.add('hidden');
       }
@@ -1109,6 +1222,7 @@
     ];
 
     state.settings = {
+      merge_normal_and_typo: true,
       batch_same_marketplace: false,
       aspect_poll_every_n_cycles: 3,
       schedule_timezone: 'UTC',
@@ -1116,20 +1230,23 @@
     };
 
     function switchTab(tab) {
+      const isMonitor = tab === 'monitor';
       const isSettings = tab === 'settings';
-      $('monitorView').classList.toggle('hidden', isSettings);
+      const isManual = tab === 'manual';
+      $('monitorView').classList.toggle('hidden', !isMonitor);
       $('settingsView').classList.toggle('hidden', !isSettings);
-      $('navMonitorBtn').className = !isSettings
-        ? 'py-4 border-b-2 border-sky-500 text-white transition-colors whitespace-nowrap'
-        : 'py-4 border-b-2 border-transparent text-slate-400 hover:text-slate-100 transition-colors whitespace-nowrap';
-      $('navSettingsBtn').className = isSettings
-        ? 'py-4 border-b-2 border-sky-500 text-white transition-colors whitespace-nowrap'
-        : 'py-4 border-b-2 border-transparent text-slate-400 hover:text-slate-100 transition-colors whitespace-nowrap';
+      $('manualView').classList.toggle('hidden', !isManual);
+      const activeCls = 'py-4 border-b-2 border-sky-500 text-white transition-colors whitespace-nowrap';
+      const idleCls = 'py-4 border-b-2 border-transparent text-slate-400 hover:text-slate-100 transition-colors whitespace-nowrap';
+      $('navMonitorBtn').className = isMonitor ? activeCls : idleCls;
+      $('navSettingsBtn').className = isSettings ? activeCls : idleCls;
+      $('navManualBtn').className = isManual ? activeCls : idleCls;
       if (isSettings) renderSettingsView();
     }
 
     $('navMonitorBtn').addEventListener('click', () => switchTab('monitor'));
     $('navSettingsBtn').addEventListener('click', () => switchTab('settings'));
+    $('navManualBtn').addEventListener('click', () => switchTab('manual'));
 
     function parseHHMM(hhmm) {
       const s = String(hhmm || '').trim();
@@ -1184,6 +1301,12 @@
       let kwCalls = kwWatches.length;
       if (state.settings.batch_same_marketplace) {
         kwCalls = new Set(kwWatches.map((w) => w.marketplace_id || 'EBAY_GB')).size;
+      } else if (state.settings.merge_normal_and_typo === false) {
+        kwCalls = enabled.reduce((sum, w) => {
+          const hasQ = Boolean((w.query || '').trim());
+          const hasTypoOrAlias = Boolean((w.enable_typo_search && hasQ) || (w.aliases || '').trim());
+          return sum + (hasQ ? 1 : 0) + (hasTypoOrAlias ? 1 : 0);
+        }, 0);
       }
       const aspectWatches = enabled.filter((w) => (w.category_ids || '').trim() && (w.aspect_filter || '').trim()).length;
       const aspectDiv = Math.max(1, Number(state.settings.aspect_poll_every_n_cycles) || 1);
@@ -1211,6 +1334,10 @@
       $('settingsProjectedDaily').className = `mt-1 font-mono tabular-nums text-base font-semibold ${over ? 'text-amber-400' : 'text-emerald-400'}`;
       $('settingsProjectedBar').style.width = `${pct}%`;
       $('settingsProjectedBar').className = `h-full transition-all duration-200 ${over ? 'bg-amber-500' : pct >= 80 ? 'bg-sky-400' : 'bg-emerald-500'}`;
+      const mergeOn = s.merge_normal_and_typo !== false;
+      $('settingsOpt1Summary').innerHTML = mergeOn
+        ? '<span class="text-emerald-400 font-medium">Option 1:</span> Normal + Typo/Alias merged (1 call)'
+        : '<span class="text-slate-400 font-medium">Option 1:</span> Normal + Typo/Alias split (2 calls)';
       $('settingsOpt2Summary').innerHTML = s.batch_same_marketplace
         ? '<span class="text-sky-400 font-medium">Option 2:</span> Marketplace batching ON'
         : '<span class="text-slate-400 font-medium">Option 2:</span> Marketplace batching OFF';
@@ -1228,6 +1355,7 @@
 
     function renderSettingsView() {
       const s = state.settings;
+      $('settingMergeNormalTypo').checked = s.merge_normal_and_typo !== false;
       $('settingBatchMarketplace').checked = Boolean(s.batch_same_marketplace);
       $('settingAspectCycles').value = String(s.aspect_poll_every_n_cycles || 3);
 
@@ -1294,6 +1422,10 @@
       } catch {}
     }
 
+    $('settingMergeNormalTypo').addEventListener('change', (e) => {
+      state.settings.merge_normal_and_typo = e.target.checked;
+      updateSettingsSummaryAndTimeline();
+    });
     $('settingBatchMarketplace').addEventListener('change', (e) => {
       state.settings.batch_same_marketplace = e.target.checked;
       updateSettingsSummaryAndTimeline();
@@ -1369,6 +1501,7 @@
       btn.textContent = 'Saving...';
       try {
         const payload = {
+          merge_normal_and_typo: state.settings.merge_normal_and_typo !== false,
           batch_same_marketplace: Boolean(state.settings.batch_same_marketplace),
           aspect_poll_every_n_cycles: Number(state.settings.aspect_poll_every_n_cycles) || 3,
           schedule_timezone: state.settings.schedule_timezone || 'UTC',
