@@ -327,6 +327,50 @@ export class WatchDatabase {
     return new Set(rows.map((r) => String(r.item_id)));
   }
 
+  getSeenItemMap(watchId: number): Map<string, string> {
+    const rows = this.db
+      .prepare('SELECT item_id, seen_at FROM seen_items WHERE watch_id = ?')
+      .all(watchId) as Array<{ item_id: string; seen_at: string }>;
+    const map = new Map<string, string>();
+    for (const r of rows) {
+      map.set(String(r.item_id), String(r.seen_at));
+    }
+    return map;
+  }
+
+  findSeenItem(
+    watchId: number,
+    itemIdOrLegacy: string,
+    legacyItemId?: string
+  ): { item_id: string; seen_at: string } | null {
+    const raw = String(itemIdOrLegacy || '').trim();
+    const legacy = String(legacyItemId || '').trim();
+    if (!raw && !legacy) return null;
+
+    if (raw) {
+      const exact = this.db
+        .prepare('SELECT item_id, seen_at FROM seen_items WHERE watch_id = ? AND item_id = ? LIMIT 1')
+        .get(watchId, raw) as { item_id: string; seen_at: string } | undefined;
+      if (exact) {
+        return { item_id: String(exact.item_id), seen_at: String(exact.seen_at) };
+      }
+    }
+
+    if (legacy && /^\d+$/.test(legacy)) {
+      const likePattern = `v%|${legacy}|%`;
+      const byLegacy = this.db
+        .prepare(
+          'SELECT item_id, seen_at FROM seen_items WHERE watch_id = ? AND (item_id = ? OR item_id LIKE ?) ORDER BY seen_at DESC LIMIT 1'
+        )
+        .get(watchId, legacy, likePattern) as { item_id: string; seen_at: string } | undefined;
+      if (byLegacy) {
+        return { item_id: String(byLegacy.item_id), seen_at: String(byLegacy.seen_at) };
+      }
+    }
+
+    return null;
+  }
+
   recordSeenItems(watchId: number, itemIds: string[]): void {
     if (itemIds.length === 0) return;
     const now = utcNowIso();

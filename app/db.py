@@ -308,6 +308,48 @@ class Database:
             ).fetchall()
             return {row["item_id"] for row in rows}
 
+    def get_seen_item_map(self, watch_id: int) -> dict[str, str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT item_id, seen_at FROM seen_items WHERE watch_id = ?",
+                (watch_id,),
+            ).fetchall()
+            return {str(row["item_id"]): str(row["seen_at"]) for row in rows}
+
+    def find_seen_item(
+        self,
+        watch_id: int,
+        item_id_or_legacy: str,
+        legacy_item_id: str = "",
+    ) -> dict[str, str] | None:
+        raw = (item_id_or_legacy or "").strip()
+        legacy = (legacy_item_id or "").strip()
+        if not raw and not legacy:
+            return None
+        with self._connect() as conn:
+            if raw:
+                row = conn.execute(
+                    "SELECT item_id, seen_at FROM seen_items WHERE watch_id = ? AND item_id = ? LIMIT 1",
+                    (watch_id, raw),
+                ).fetchone()
+                if row:
+                    return {"item_id": str(row["item_id"]), "seen_at": str(row["seen_at"])}
+            if legacy:
+                row = conn.execute(
+                    """
+                    SELECT item_id, seen_at
+                    FROM seen_items
+                    WHERE watch_id = ?
+                      AND (item_id = ? OR item_id LIKE ?)
+                    ORDER BY seen_at DESC
+                    LIMIT 1
+                    """,
+                    (watch_id, legacy, f"v%|{legacy}|%"),
+                ).fetchone()
+                if row:
+                    return {"item_id": str(row["item_id"]), "seen_at": str(row["seen_at"])}
+        return None
+
     def record_seen_items(self, watch_id: int, item_ids: list[str]) -> None:
         if not item_ids:
             return

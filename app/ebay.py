@@ -13,6 +13,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -21,6 +22,8 @@ logger = logging.getLogger("ebay_monitor.ebay")
 
 EBAY_OAUTH_URL = "https://api.ebay.com/identity/v1/oauth2/token"
 EBAY_BROWSE_SEARCH_URL = "https://api.ebay.com/buy/browse/v1/item_summary/search"
+EBAY_BROWSE_ITEM_URL = "https://api.ebay.com/buy/browse/v1/item"
+EBAY_BROWSE_LEGACY_ITEM_URL = "https://api.ebay.com/buy/browse/v1/item/get_item_by_legacy_id"
 EBAY_RATE_LIMIT_URL = "https://api.ebay.com/developer/analytics/v1_beta/rate_limit/"
 EBAY_OAUTH_SCOPE = "https://api.ebay.com/oauth/api_scope"
 TOKEN_REFRESH_BUFFER_SECONDS = 300  # Refresh 5 minutes before expiry
@@ -315,13 +318,56 @@ def filter_items_by_title_relevance(
     return kept, dropped
 
 
-def classify_and_filter_keyword_items(
+def extract_legacy_item_id(raw: str | None) -> str:
+    """Extract the numeric eBay item number from a raw ID, v1|...|0 ID, or listing URL."""
+    trimmed = (raw or "").strip()
+    if not trimmed:
+        return ""
+    if re.fullmatch(r"\d{8,16}", trimmed):
+        return trimmed
+    restful = re.match(r"^v\d+\|(\d{8,16})\|", trimmed, re.IGNORECASE)
+    if restful:
+        return restful.group(1)
+    itm_match = re.search(r"/itm/(?:[^/?#]+/)?(\d{8,16})(?:[/?#]|$)", trimmed, re.IGNORECASE)
+    if itm_match:
+        return itm_match.group(1)
+    param_match = re.search(r"[?&](?:item|itemId|legacy_item_id)=(\d{8,16})\b", trimmed, re.IGNORECASE)
+    if param_match:
+        return param_match.group(1)
+    fallback = re.search(r"\b(\d{10,16})\b", trimmed)
+    return fallback.group(1) if fallback else ""
+
+
+def _format_listing_date(iso: str | None) -> str:
+    if not iso or not isinstance(iso, str):
+        return ""
+    cleaned = iso.strip()
+    if not cleaned:
+        return ""
+    try:
+        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00")).astimezone(timezone.utc)
+        return dt.strftime("%d %b %Y, %H:%M UTC")
+    except ValueError:
+        return cleaned
+
+
+def _parse_numeric_price(raw_price: Any) -> float | None:
+    if raw_price in (None, ""):
+        return None
+    try:
+        val = float(raw_price)
+        return val if val == val else None
+    except (TypeError, ValueError):
+        return None
+
+
+def classify_and_filter_keyword_items_with_reasons(
     items: list[dict[str, Any]],
     query: str,
     enable_typo_search: bool,
     aliases: str | None,
-) -> tuple[list[dict[str, Any]], int]:
-    """Option 1 classifier: label merged query items as Normal vs Typo/Alias, drop spam."""
+) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]]]:
+    """Option 1 classifier returning per-item exclusion reasons for audit logs."""
     cleaned_query = _normalize_whitespace(query)
     normal_candidates: list[str] = [cleaned_query] if cleaned_query else []
 
@@ -336,10 +382,17 @@ def classify_and_filter_keyword_items(
             normal_candidates.append(joined)
 
     if not normal_candidates and not typo_candidates:
-        return items, 0
+        return items, 0, []
 
     kept: list[dict[str, Any]] = []
-    dropped = 0
+    excluded_items: list[dict[str, Any]] = []
+    label = cleaned_query or ", ".join(parse_csv_terms(aliases)[:3])
+    drop_reason = (
+        f'Title did not match query "{label}" or its typo/alias variants'
+        if typo_candidates
+        else f'Title did not match query "{label}"'
+    )
+
     for item in items:
         title = item.get("title") or ""
         if any(_title_matches_phrase(title, phrase) for phrase in normal_candidates):
@@ -347,15 +400,29 @@ def classify_and_filter_keyword_items(
         elif any(_title_matches_phrase(title, phrase) for phrase in typo_candidates):
             kept.append({**item, "match_source": "Typo/Alias"})
         else:
-            dropped += 1
+            excluded_items.append({"item": item, "reason": drop_reason})
+    return kept, len(excluded_items), excluded_items
+
+
+def classify_and_filter_keyword_items(
+    items: list[dict[str, Any]],
+    query: str,
+    enable_typo_search: bool,
+    aliases: str | None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Option 1 classifier: label merged query items as Normal vs Typo/Alias, drop spam."""
+    kept, dropped, _ = classify_and_filter_keyword_items_with_reasons(
+        items, query, enable_typo_search, aliases
+    )
     return kept, dropped
 
 
-def filter_items_for_watch_locally(
+def filter_items_for_watch_locally_with_reasons(
     items: list[dict[str, Any]],
     watch: dict[str, Any],
-) -> tuple[list[dict[str, Any]], int]:
-    """Option 2 local filter: apply exact watch price/options/condition/category/exclude rules."""
+) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]]]:
+    """Option 2 local filter returning exact per-item exclusion reasons."""
+    mp = get_marketplace(watch.get("marketplace_id") or "EBAY_GB")
     allowed_options = [opt.upper() for opt in parse_csv_terms(watch.get("buying_options"))]
     allowed_conditions = {
         c for c in parse_csv_terms(watch.get("condition_ids")) if c.isdigit()
@@ -366,7 +433,7 @@ def filter_items_for_watch_locally(
     min_price = watch.get("min_price")
     max_price = watch.get("max_price")
 
-    title_matched, _ = classify_and_filter_keyword_items(
+    title_matched, _, _ = classify_and_filter_keyword_items_with_reasons(
         items,
         watch.get("query") or "",
         bool(watch.get("enable_typo_search")),
@@ -374,33 +441,59 @@ def filter_items_for_watch_locally(
     )
 
     spec_matched: list[dict[str, Any]] = []
+    excluded_items: list[dict[str, Any]] = []
     for item in title_matched:
-        raw_price = item.get("price")
-        parsed_price: float | None = None
-        if raw_price not in (None, ""):
-            try:
-                parsed_price = float(raw_price)
-            except (TypeError, ValueError):
-                parsed_price = None
+        parsed_price = _parse_numeric_price(item.get("price"))
+        sym = CURRENCY_SYMBOLS.get(str(item.get("currency") or ""), mp.symbol)
 
         if min_price is not None and (parsed_price is None or parsed_price < float(min_price)):
+            reason = (
+                f"Price unavailable (watch min is {sym}{min_price:g})"
+                if parsed_price is None
+                else f"Price {sym}{parsed_price:g} is below watch min {sym}{float(min_price):g}"
+            )
+            excluded_items.append({"item": item, "reason": reason})
             continue
         if max_price is not None and (parsed_price is None or parsed_price > float(max_price)):
+            reason = (
+                f"Price unavailable (watch max is {sym}{max_price:g})"
+                if parsed_price is None
+                else f"Price {sym}{parsed_price:g} exceeds watch max {sym}{float(max_price):g}"
+            )
+            excluded_items.append({"item": item, "reason": reason})
             continue
         item_opts = [str(o).upper() for o in (item.get("buyingOptions") or [])]
         if allowed_options and item_opts:
             if not any(req in item_opts for req in allowed_options):
+                excluded_items.append(
+                    {
+                        "item": item,
+                        "reason": f"Buying options [{', '.join(item_opts)}] not in watch [{', '.join(allowed_options)}]",
+                    }
+                )
                 continue
         item_cond_id = str(item.get("conditionId") or "").strip()
         if allowed_conditions and item_cond_id and item_cond_id not in allowed_conditions:
+            excluded_items.append(
+                {
+                    "item": item,
+                    "reason": f"Condition ID {item_cond_id} ({item.get('condition') or 'Unknown'}) not in [{', '.join(sorted(allowed_conditions))}]",
+                }
+            )
             continue
         item_cat_ids = [str(c) for c in (item.get("categoryIds") or []) if str(c).strip()]
         if allowed_categories and item_cat_ids:
             if not any(cid in allowed_categories for cid in item_cat_ids):
+                excluded_items.append(
+                    {
+                        "item": item,
+                        "reason": f"Category [{', '.join(item_cat_ids)}] not in watch [{', '.join(sorted(allowed_categories))}]",
+                    }
+                )
                 continue
         spec_matched.append(item)
 
-    filtered, exclude_dropped = apply_exclude_filter(
+    filtered, exclude_dropped, kw_excluded = apply_exclude_filter_with_reasons(
         spec_matched, watch.get("exclude_keywords")
     )
     deduped: list[dict[str, Any]] = []
@@ -411,7 +504,400 @@ def filter_items_for_watch_locally(
             continue
         seen_ids.add(iid)
         deduped.append(item)
+    return deduped, exclude_dropped, excluded_items + kw_excluded
+
+
+def filter_items_for_watch_locally(
+    items: list[dict[str, Any]],
+    watch: dict[str, Any],
+) -> tuple[list[dict[str, Any]], int]:
+    """Option 2 local filter: apply exact watch price/options/condition/category/exclude rules."""
+    deduped, exclude_dropped, _ = filter_items_for_watch_locally_with_reasons(items, watch)
     return deduped, exclude_dropped
+
+
+def diagnose_item_against_watch(
+    item: dict[str, Any] | None,
+    watch: dict[str, Any],
+    seen_at: str | None = None,
+    inferred_category_id: str = "",
+    auto_predict_category: bool = True,
+) -> dict[str, Any]:
+    """Evaluate a live eBay listing against every filter rule of a watch."""
+    checks: list[dict[str, str]] = []
+    mp = get_marketplace(watch.get("marketplace_id") or "EBAY_GB")
+    enabled = bool(watch.get("enabled", True))
+    seeded = bool(watch.get("seeded", False))
+
+    if not enabled:
+        checks.append(
+            {
+                "rule": "Watch Status",
+                "status": "warn",
+                "detail": "Watch is currently PAUSED and skipped by the background poller.",
+            }
+        )
+    else:
+        checks.append(
+            {
+                "rule": "Watch Status",
+                "status": "pass",
+                "detail": (
+                    "Watch is active and seeded."
+                    if seeded
+                    else "Watch is active and awaiting silent first-poll seeding."
+                ),
+            }
+        )
+
+    if seen_at:
+        seen_fmt = _format_listing_date(seen_at) or seen_at
+        checks.append(
+            {
+                "rule": "SQLite Deduplication (seen_items)",
+                "status": "warn",
+                "detail": f"Already recorded as seen on {seen_fmt}. Existing seen items never trigger repeat alerts.",
+            }
+        )
+    else:
+        checks.append(
+            {
+                "rule": "SQLite Deduplication (seen_items)",
+                "status": "pass",
+                "detail": "Not in seen_items for this watch (unseen).",
+            }
+        )
+
+    if not item:
+        seen_fmt = _format_listing_date(seen_at) or seen_at if seen_at else ""
+        verdict = "already_seen" if seen_at else ("paused" if not enabled else "unknown")
+        summary = (
+            f"Already recorded in seen_items ({seen_fmt})."
+            if seen_at
+            else "Live eBay item details unavailable to evaluate filter rules."
+        )
+        return {
+            "watch_id": int(watch["id"]),
+            "watch_name": str(watch["name"]),
+            "marketplace_id": str(watch["marketplace_id"]),
+            "enabled": enabled,
+            "seeded": seeded,
+            "verdict": verdict,
+            "summary": summary,
+            "seen_at": seen_at,
+            "inferred_category_id": inferred_category_id or None,
+            "checks": checks,
+        }
+
+    failed_reasons: list[str] = []
+    item_title = str(item.get("title") or "")
+
+    # 1. Listing Active check
+    item_end_date = str(item.get("itemEndDate") or "").strip()
+    if item_end_date:
+        try:
+            end_dt = datetime.fromisoformat(item_end_date.replace("Z", "+00:00"))
+            if end_dt < datetime.now(timezone.utc):
+                detail = f"Listing ended on {_format_listing_date(item_end_date) or item_end_date}."
+                checks.append({"rule": "Listing Active", "status": "fail", "detail": detail})
+                failed_reasons.append(detail)
+        except ValueError:
+            pass
+
+    # 2. Title Relevance
+    cleaned_query = _normalize_whitespace(watch.get("query") or "")
+    typo_terms = (
+        generate_typo_variants(cleaned_query)
+        if bool(watch.get("enable_typo_search")) and cleaned_query
+        else []
+    )
+    alias_terms = parse_csv_terms(watch.get("aliases"))
+    has_keyword_rules = bool(cleaned_query or alias_terms)
+    has_aspect_rules = bool(
+        format_aspect_filter(watch.get("category_ids"), watch.get("aspect_filter"))
+    )
+
+    if has_keyword_rules:
+        normal_candidates = [cleaned_query] if cleaned_query else []
+        if cleaned_query and not typo_terms and not alias_terms:
+            joined = re.sub(r"\s+", "", cleaned_query)
+            if joined.lower() != cleaned_query.lower():
+                normal_candidates.append(joined)
+        typo_candidates = [*typo_terms, *alias_terms]
+        matched_normal = next(
+            (p for p in normal_candidates if _title_matches_phrase(item_title, p)), None
+        )
+        matched_typo = (
+            next((p for p in typo_candidates if _title_matches_phrase(item_title, p)), None)
+            if not matched_normal
+            else None
+        )
+        if matched_normal:
+            checks.append(
+                {
+                    "rule": "Title Relevance",
+                    "status": "pass",
+                    "detail": f'Matched Normal query "{matched_normal}".',
+                }
+            )
+        elif matched_typo:
+            checks.append(
+                {
+                    "rule": "Title Relevance",
+                    "status": "pass",
+                    "detail": f'Matched Typo/Alias variant "{matched_typo}".',
+                }
+            )
+        elif has_aspect_rules:
+            checks.append(
+                {
+                    "rule": "Title Relevance",
+                    "status": "warn",
+                    "detail": f'Title did not match "{cleaned_query or ", ".join(alias_terms)}", but this watch also runs a keyword-less Aspect Filter.',
+                }
+            )
+        else:
+            label = cleaned_query or ", ".join(alias_terms)
+            suffix = " or its typo/alias variants" if typo_candidates else ""
+            detail = f'Title "{item_title}" does not match query "{label}"{suffix}.'
+            checks.append({"rule": "Title Relevance", "status": "fail", "detail": detail})
+            failed_reasons.append(f'Title does not match "{label}"')
+    else:
+        checks.append(
+            {
+                "rule": "Title Relevance",
+                "status": "info",
+                "detail": "Keyword-less Aspect watch (matches via Category ID + Aspect Filter).",
+            }
+        )
+
+    # 3. Exclude Keywords
+    excludes = [kw.lower() for kw in parse_csv_terms(watch.get("exclude_keywords"))]
+    if excludes:
+        matched_ex = next((kw for kw in excludes if kw in item_title.lower()), None)
+        if matched_ex:
+            detail = f'Title contains excluded keyword "{matched_ex}".'
+            checks.append({"rule": "Exclude Keywords", "status": "fail", "detail": detail})
+            failed_reasons.append(detail)
+        else:
+            checks.append(
+                {
+                    "rule": "Exclude Keywords",
+                    "status": "pass",
+                    "detail": f"None of [{', '.join(excludes)}] found in title.",
+                }
+            )
+
+    # 4. Price Range
+    min_price = watch.get("min_price")
+    max_price = watch.get("max_price")
+    item_price = _parse_numeric_price(item.get("price"))
+    item_currency = str(item.get("currency") or "")
+    sym = str(item.get("symbol") or CURRENCY_SYMBOLS.get(item_currency, mp.symbol))
+
+    if min_price is not None or max_price is not None:
+        if item_currency and item_currency.upper() != mp.currency.upper():
+            checks.append(
+                {
+                    "rule": "Price & Currency",
+                    "status": "warn",
+                    "detail": f"Listing currency {item_currency} differs from {watch['marketplace_id']} filter currency {mp.currency}.",
+                }
+            )
+        if item_price is None:
+            lo = f"{min_price:g}" if min_price is not None else "any"
+            hi = f"{max_price:g}" if max_price is not None else "any"
+            detail = f"Browse API returned no numeric price (watch requires {lo}..{hi} {mp.currency})."
+            checks.append({"rule": "Price Range", "status": "fail", "detail": detail})
+            failed_reasons.append(detail)
+        elif min_price is not None and item_price < float(min_price):
+            detail = f"Browse API price {sym}{item_price:g} {item_currency} is below Min Price {mp.symbol}{float(min_price):g}."
+            checks.append({"rule": "Price Range", "status": "fail", "detail": detail})
+            failed_reasons.append(detail)
+        elif max_price is not None and item_price > float(max_price):
+            over_by = round(item_price - float(max_price), 2)
+            fee_hint = (
+                " (Note: eBay UK Browse API prices can include Buyer Protection fees slightly above the web price.)"
+                if over_by <= 50 and watch.get("marketplace_id") == "EBAY_GB"
+                else ""
+            )
+            detail = f"Browse API price {sym}{item_price:g} {item_currency} exceeds Max Price {mp.symbol}{float(max_price):g} by {mp.symbol}{over_by:g}.{fee_hint}"
+            checks.append({"rule": "Price Range", "status": "fail", "detail": detail})
+            failed_reasons.append(
+                f"Price {sym}{item_price:g} exceeds Max Price {mp.symbol}{float(max_price):g}"
+            )
+        else:
+            lo = f"{mp.symbol}{float(min_price):g}" if min_price is not None else "any"
+            hi = f"{mp.symbol}{float(max_price):g}" if max_price is not None else "any"
+            checks.append(
+                {
+                    "rule": "Price Range",
+                    "status": "pass",
+                    "detail": f"Browse API price {sym}{item_price:g} {item_currency} is within {lo} – {hi}.",
+                }
+            )
+    else:
+        checks.append(
+            {
+                "rule": "Price Range",
+                "status": "pass",
+                "detail": "No min/max price limits set on this watch.",
+            }
+        )
+
+    # 5. Buying Options
+    allowed_options = [o.upper() for o in parse_csv_terms(watch.get("buying_options"))]
+    if allowed_options:
+        item_opts = [str(o).upper() for o in (item.get("buyingOptions") or [])]
+        if not item_opts:
+            checks.append(
+                {
+                    "rule": "Buying Options",
+                    "status": "info",
+                    "detail": f"Watch allows [{', '.join(allowed_options)}]; item payload omitted buyingOptions.",
+                }
+            )
+        elif any(req in item_opts for req in allowed_options):
+            checks.append(
+                {
+                    "rule": "Buying Options",
+                    "status": "pass",
+                    "detail": f"Listing options [{', '.join(item_opts)}] match watch [{', '.join(allowed_options)}].",
+                }
+            )
+        else:
+            detail = f"Listing options [{', '.join(item_opts)}] do not match watch [{', '.join(allowed_options)}]."
+            checks.append({"rule": "Buying Options", "status": "fail", "detail": detail})
+            failed_reasons.append(detail)
+
+    # 6. Condition IDs
+    allowed_conditions = [
+        c for c in parse_csv_terms(watch.get("condition_ids")) if c.isdigit()
+    ]
+    if allowed_conditions:
+        cond_id = str(item.get("conditionId") or "").strip()
+        cond_label = str(item.get("condition") or "")
+        if not cond_id:
+            checks.append(
+                {
+                    "rule": "Condition IDs",
+                    "status": "warn",
+                    "detail": f"Watch requires [{', '.join(allowed_conditions)}], but listing has no conditionId ({cond_label or 'N/A'}).",
+                }
+            )
+        elif cond_id in allowed_conditions:
+            checks.append(
+                {
+                    "rule": "Condition IDs",
+                    "status": "pass",
+                    "detail": f"Condition ID {cond_id} ({cond_label or 'Match'}) is allowed.",
+                }
+            )
+        else:
+            detail = f"Condition ID {cond_id} ({cond_label or 'Unknown'}) is not in watch Condition IDs [{', '.join(allowed_conditions)}]."
+            checks.append({"rule": "Condition IDs", "status": "fail", "detail": detail})
+            failed_reasons.append(detail)
+
+    # 7. Category IDs
+    manual_cats = [c for c in parse_csv_terms(watch.get("category_ids")) if c.isdigit()]
+    item_cats = [str(c) for c in (item.get("categoryIds") or []) if str(c).strip()]
+    cat_path = str(item.get("categoryPath") or "").strip()
+    uses_or_query = bool(
+        build_typo_alias_query(
+            watch.get("query") or "",
+            bool(watch.get("enable_typo_search")),
+            watch.get("aliases"),
+        )
+    )
+    inferred_cat = (inferred_category_id or "").strip()
+
+    if manual_cats:
+        if not item_cats:
+            checks.append(
+                {
+                    "rule": "Category IDs (Manual)",
+                    "status": "info",
+                    "detail": f"Watch restricts to [{', '.join(manual_cats)}]; item payload omitted category IDs.",
+                }
+            )
+        elif any(cid in manual_cats for cid in item_cats):
+            path_part = f" ({cat_path})" if cat_path else ""
+            checks.append(
+                {
+                    "rule": "Category IDs (Manual)",
+                    "status": "pass",
+                    "detail": f"Listing category [{', '.join(item_cats)}]{path_part} matches manual Category IDs [{', '.join(manual_cats)}].",
+                }
+            )
+        else:
+            path_part = f" ({cat_path})" if cat_path else ""
+            detail = f"Listing category [{', '.join(item_cats)}]{path_part} is outside manual Category IDs [{', '.join(manual_cats)}]."
+            checks.append({"rule": "Category IDs (Manual)", "status": "fail", "detail": detail})
+            failed_reasons.append(
+                f"Category [{', '.join(item_cats)}] outside manual [{', '.join(manual_cats)}]"
+            )
+    elif auto_predict_category and uses_or_query and inferred_cat:
+        path_part = f" ({cat_path})" if cat_path else ""
+        if item_cats and inferred_cat not in item_cats:
+            detail = f'Listing category [{", ".join(item_cats)}]{path_part} differs from Auto-Predicted Dominant Category {inferred_cat}. Uncheck "Auto-Predict Dominant Category ID" in Settings to include cross-category listings.'
+            checks.append(
+                {"rule": "Category IDs (Auto-Predicted)", "status": "fail", "detail": detail}
+            )
+            failed_reasons.append(
+                f"Category [{', '.join(item_cats)}] blocked by Auto-Predicted {inferred_cat}"
+            )
+        else:
+            checks.append(
+                {
+                    "rule": "Category IDs (Auto-Predicted)",
+                    "status": "pass",
+                    "detail": f"Listing category [{', '.join(item_cats) or inferred_cat}]{path_part} matches Auto-Predicted Dominant Category {inferred_cat}.",
+                }
+            )
+    else:
+        path_part = f" — {cat_path}" if cat_path else ""
+        checks.append(
+            {
+                "rule": "Category IDs",
+                "status": "pass",
+                "detail": (
+                    f"No category restriction active (listing is in [{', '.join(item_cats)}]{path_part})."
+                    if item_cats
+                    else "No category restriction active."
+                ),
+            }
+        )
+
+    if failed_reasons:
+        verdict = "excluded"
+        summary = f"Excluded: {failed_reasons[0]}"
+    elif seen_at:
+        verdict = "already_seen"
+        seen_fmt = _format_listing_date(seen_at) or seen_at
+        summary = f"Matches all rules, but already recorded in seen_items ({seen_fmt})."
+    elif not enabled:
+        verdict = "paused"
+        summary = "Matches all rules, but this watch is currently paused."
+    else:
+        verdict = "would_alert"
+        summary = (
+            "Matches all rules and is unseen — will alert if returned in eBay newlyListed results (top 20 per poll)."
+            if seeded
+            else "Matches all rules — will be silently seeded on this watch's first poll."
+        )
+
+    return {
+        "watch_id": int(watch["id"]),
+        "watch_name": str(watch["name"]),
+        "marketplace_id": str(watch["marketplace_id"]),
+        "enabled": enabled,
+        "seeded": seeded,
+        "verdict": verdict,
+        "summary": summary,
+        "seen_at": seen_at,
+        "inferred_category_id": inferred_cat or None,
+        "checks": checks,
+    }
 
 
 def build_marketplace_batch_chunks(
@@ -540,23 +1026,35 @@ def build_marketplace_batch_chunks(
     return chunks
 
 
+def apply_exclude_filter_with_reasons(
+    items: list[dict[str, Any]],
+    exclude_keywords: str | None,
+) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]]]:
+    """Drop items matching exclude keywords and return per-item exclusion reasons."""
+    excludes = [kw.lower() for kw in parse_csv_terms(exclude_keywords)]
+    if not excludes:
+        return items, 0, []
+
+    kept: list[dict[str, Any]] = []
+    excluded_items: list[dict[str, Any]] = []
+    for item in items:
+        title_lower = (item.get("title") or "").lower()
+        matched_kw = next((kw for kw in excludes if kw in title_lower), None)
+        if matched_kw:
+            excluded_items.append(
+                {"item": item, "reason": f'Excluded by keyword "{matched_kw}"'}
+            )
+            continue
+        kept.append(item)
+    return kept, len(excluded_items), excluded_items
+
+
 def apply_exclude_filter(
     items: list[dict[str, Any]],
     exclude_keywords: str | None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Silently drop items whose title contains any exclude keyword (case-insensitive)."""
-    excludes = [kw.lower() for kw in parse_csv_terms(exclude_keywords)]
-    if not excludes:
-        return items, 0
-
-    kept: list[dict[str, Any]] = []
-    dropped = 0
-    for item in items:
-        title_lower = (item.get("title") or "").lower()
-        if any(kw in title_lower for kw in excludes):
-            dropped += 1
-            continue
-        kept.append(item)
+    kept, dropped, _ = apply_exclude_filter_with_reasons(items, exclude_keywords)
     return kept, dropped
 
 
@@ -1278,6 +1776,7 @@ class EbayBrowseClient:
         formatted_aspect = format_aspect_filter(category_ids, aspect_filter_raw)
 
         combined_raw: list[dict[str, Any]] = []
+        excluded_items: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         total_excluded = 0
         executed_strategies: list[str] = []
@@ -1299,11 +1798,17 @@ class EbayBrowseClient:
                     marketplace_id, {**base_or_params, "q": merged_keyword_query}
                 )
                 normalized = [normalize_item(item, "Normal") for item in raw_items]
-                relevant, irrelevant_dropped = classify_and_filter_keyword_items(
-                    normalized, query, enable_typo, aliases
+                relevant, irrelevant_dropped, irr_records = (
+                    classify_and_filter_keyword_items_with_reasons(
+                        normalized, query, enable_typo, aliases
+                    )
                 )
-                filtered, exclude_dropped = apply_exclude_filter(relevant, exclude_keywords)
+                filtered, exclude_dropped, ex_records = apply_exclude_filter_with_reasons(
+                    relevant, exclude_keywords
+                )
                 total_excluded += irrelevant_dropped + exclude_dropped
+                excluded_items.extend(irr_records)
+                excluded_items.extend(ex_records)
                 _append_unique(filtered)
             else:
                 if query:
@@ -1313,13 +1818,17 @@ class EbayBrowseClient:
                         marketplace_id, {**base_plain_params, "q": query}
                     )
                     normalized = [normalize_item(item, "Normal") for item in raw_items]
-                    relevant, irrelevant_dropped = classify_and_filter_keyword_items(
-                        normalized, query, False, ""
+                    relevant, irrelevant_dropped, irr_records = (
+                        classify_and_filter_keyword_items_with_reasons(
+                            normalized, query, False, ""
+                        )
                     )
-                    filtered, exclude_dropped = apply_exclude_filter(
+                    filtered, exclude_dropped, ex_records = apply_exclude_filter_with_reasons(
                         relevant, exclude_keywords
                     )
                     total_excluded += irrelevant_dropped + exclude_dropped
+                    excluded_items.extend(irr_records)
+                    excluded_items.extend(ex_records)
                     _append_unique(filtered)
 
                 if generated_typo_query:
@@ -1329,13 +1838,17 @@ class EbayBrowseClient:
                         marketplace_id, {**base_or_params, "q": generated_typo_query}
                     )
                     normalized = [normalize_item(item, "Typo/Alias") for item in raw_items]
-                    relevant, irrelevant_dropped = classify_and_filter_keyword_items(
-                        normalized, query, enable_typo, aliases
+                    relevant, irrelevant_dropped, irr_records = (
+                        classify_and_filter_keyword_items_with_reasons(
+                            normalized, query, enable_typo, aliases
+                        )
                     )
-                    filtered, exclude_dropped = apply_exclude_filter(
+                    filtered, exclude_dropped, ex_records = apply_exclude_filter_with_reasons(
                         relevant, exclude_keywords
                     )
                     total_excluded += irrelevant_dropped + exclude_dropped
+                    excluded_items.extend(irr_records)
+                    excluded_items.extend(ex_records)
                     _append_unique(filtered)
 
         if include_aspect and formatted_aspect:
@@ -1345,8 +1858,11 @@ class EbayBrowseClient:
             aspect_params.pop("q", None)
             raw_items = await self._browse_search_request(marketplace_id, aspect_params)
             normalized = [normalize_item(item, "Hidden/Aspect") for item in raw_items]
-            filtered, exclude_dropped = apply_exclude_filter(normalized, exclude_keywords)
+            filtered, exclude_dropped, ex_records = apply_exclude_filter_with_reasons(
+                normalized, exclude_keywords
+            )
             total_excluded += exclude_dropped
+            excluded_items.extend(ex_records)
             _append_unique(filtered)
 
         return {
@@ -1361,8 +1877,98 @@ class EbayBrowseClient:
             "inferred_category_id": inferred_cat,
             "strategies_executed": executed_strategies,
             "excluded_count": total_excluded,
+            "excluded_items": excluded_items,
             "api_calls_used": api_calls_used,
         }
+
+    async def get_item_by_id(
+        self, marketplace_id: str, raw_input: str
+    ) -> dict[str, Any] | None:
+        """Fetch a single live eBay listing by legacy numeric ID or RESTful itemId."""
+        mp = get_marketplace(marketplace_id)
+        trimmed = (raw_input or "").strip()
+        is_restful = bool(re.match(r"^v\d+\|\d+\|", trimmed, re.IGNORECASE))
+        legacy_id = extract_legacy_item_id(trimmed)
+        if not is_restful and not legacy_id:
+            return None
+
+        url = (
+            f"{EBAY_BROWSE_ITEM_URL}/{quote(trimmed, safe='')}"
+            if is_restful
+            else EBAY_BROWSE_LEGACY_ITEM_URL
+        )
+        params = None if is_restful else {"legacy_item_id": legacy_id}
+
+        for attempt in (1, 2):
+            token = await self.get_access_token(force_refresh=(attempt > 1))
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "X-EBAY-C-MARKETPLACE-ID": mp.id,
+                "Accept": "application/json",
+            }
+            self._record_api_call()
+            resp = await self._http.get(url, headers=headers, params=params)
+            if resp.status_code == 401 and attempt == 1:
+                self._access_token = None
+                continue
+            if resp.status_code == 404:
+                return None
+            if resp.status_code >= 400:
+                logger.error(
+                    "ebay_get_item_error status=%s marketplace=%s body=%s",
+                    resp.status_code,
+                    mp.id,
+                    resp.text[:300],
+                )
+                resp.raise_for_status()
+
+            raw = resp.json()
+            if not isinstance(raw, dict):
+                return None
+            base = normalize_item(raw, "Normal")
+            price_num = _parse_numeric_price(base.get("price"))
+            currency = base.get("currency") or mp.currency
+            symbol = CURRENCY_SYMBOLS.get(currency, mp.symbol)
+
+            cat_ids = list(base.get("categoryIds") or [])
+            raw_cat_id = str(raw.get("categoryId") or "").strip()
+            if raw_cat_id and raw_cat_id not in cat_ids:
+                cat_ids.insert(0, raw_cat_id)
+            cat_id_path = str(raw.get("categoryIdPath") or "").strip()
+            if cat_id_path:
+                for part in cat_id_path.split("|"):
+                    p = part.strip()
+                    if p.isdigit() and p not in cat_ids:
+                        cat_ids.append(p)
+
+            seller_obj = raw.get("seller")
+            seller_username = (
+                str(seller_obj.get("username") or "").strip()
+                if isinstance(seller_obj, dict)
+                else ""
+            )
+
+            return {
+                "itemId": base["itemId"] or (trimmed if is_restful else f"v1|{legacy_id}|0"),
+                "legacyItemId": str(raw.get("legacyItemId") or legacy_id or extract_legacy_item_id(base["itemId"])),
+                "title": base["title"],
+                "price": price_num,
+                "currency": currency,
+                "symbol": symbol,
+                "buyingOptions": base["buyingOptions"],
+                "bidCount": base.get("bidCount"),
+                "condition": base["condition"],
+                "conditionId": base["conditionId"],
+                "categoryIds": cat_ids,
+                "categoryPath": str(raw.get("categoryPath") or ""),
+                "thumbnail": base["thumbnail"],
+                "itemWebUrl": base["itemWebUrl"],
+                "itemCreationDate": base["itemCreationDate"],
+                "itemEndDate": str(raw.get("itemEndDate") or ""),
+                "sellerUsername": seller_username,
+                "match_source": "Normal",
+            }
+        return None
 
     async def search_marketplace_batch(self, chunk: dict[str, Any]) -> list[dict[str, Any]]:
         """Option 2: Execute 1 single-page (limit=200) Browse API call for a batched chunk."""

@@ -1,16 +1,19 @@
 import {
-  applyExcludeFilter,
+  applyExcludeFilterWithReasons,
   buildBrowseFilter,
   buildMergedKeywordQuery,
   buildTypoAliasQuery,
-  classifyAndFilterKeywordItems,
+  classifyAndFilterKeywordItemsWithReasons,
   deduplicateListings,
   extractDominantCategoryId,
+  extractLegacyItemId,
   formatAspectFilter,
   getMarketplace,
   MARKETPLACES,
   parseRateLimitsResponse,
   type ApiQuotaSnapshot,
+  type ExcludedItemRecord,
+  type InspectedListingItem,
   type MatchSource,
   type PreviewItem,
   type PreviewResponse,
@@ -19,9 +22,15 @@ import {
 
 const EBAY_OAUTH_URL = 'https://api.ebay.com/identity/v1/oauth2/token';
 const EBAY_BROWSE_SEARCH_URL = 'https://api.ebay.com/buy/browse/v1/item_summary/search';
+const EBAY_BROWSE_ITEM_URL = 'https://api.ebay.com/buy/browse/v1/item/';
+const EBAY_BROWSE_LEGACY_ITEM_URL = 'https://api.ebay.com/buy/browse/v1/item/get_item_by_legacy_id';
 const EBAY_RATE_LIMIT_URL = 'https://api.ebay.com/developer/analytics/v1_beta/rate_limit/';
 const EBAY_OAUTH_SCOPE = 'https://api.ebay.com/oauth/api_scope';
 const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
+
+export interface SearchWatchResult extends PreviewResponse {
+  excluded_items: ExcludedItemRecord[];
+}
 
 export interface LiveSearchParams {
   query: string;
@@ -391,7 +400,7 @@ export class LiveEbayBrowseClient {
       mergeNormalAndTypo?: boolean;
       autoPredictCategory?: boolean;
     } = {}
-  ): Promise<PreviewResponse> {
+  ): Promise<SearchWatchResult> {
     const includeKeyword = options.includeKeyword !== false;
     const includeAspect = options.includeAspect !== false;
     const mergeNormalAndTypo = options.mergeNormalAndTypo !== false;
@@ -454,6 +463,7 @@ export class LiveEbayBrowseClient {
     const formattedAspectFilter = formatAspectFilter(categoryIds, watch.aspect_filter || '');
 
     const collected: PreviewItem[] = [];
+    const excludedItems: ExcludedItemRecord[] = [];
     let totalExcluded = 0;
     const strategies: MatchSource[] = [];
     let apiCallsUsed = 0;
@@ -470,17 +480,18 @@ export class LiveEbayBrowseClient {
         const normalized = rawItems.map((raw) =>
           normalizeEbayItem(raw, 'Normal', marketplaceId)
         );
-        const classified = classifyAndFilterKeywordItems(
+        const classified = classifyAndFilterKeywordItemsWithReasons(
           normalized,
           query,
           Boolean(watch.enable_typo_search),
           watch.aliases || ''
         );
-        const { kept, dropped } = applyExcludeFilter(
+        const { kept, dropped, excludedItems: kwExcluded } = applyExcludeFilterWithReasons(
           classified.kept,
           watch.exclude_keywords || ''
         );
         totalExcluded += classified.dropped + dropped;
+        excludedItems.push(...classified.excludedItems, ...kwExcluded);
         collected.push(...kept);
       } else {
         // Option 1 OFF (or only 1 keyword strategy configured): run plain Normal and/or separate Typo/Alias
@@ -494,12 +505,13 @@ export class LiveEbayBrowseClient {
           const normalized = rawItems.map((raw) =>
             normalizeEbayItem(raw, 'Normal', marketplaceId)
           );
-          const classified = classifyAndFilterKeywordItems(normalized, query, false, '');
-          const { kept, dropped } = applyExcludeFilter(
+          const classified = classifyAndFilterKeywordItemsWithReasons(normalized, query, false, '');
+          const { kept, dropped, excludedItems: kwExcluded } = applyExcludeFilterWithReasons(
             classified.kept,
             watch.exclude_keywords || ''
           );
           totalExcluded += classified.dropped + dropped;
+          excludedItems.push(...classified.excludedItems, ...kwExcluded);
           collected.push(...kept);
         }
 
@@ -513,17 +525,18 @@ export class LiveEbayBrowseClient {
           const normalized = rawItems.map((raw) =>
             normalizeEbayItem(raw, 'Typo/Alias', marketplaceId)
           );
-          const classified = classifyAndFilterKeywordItems(
+          const classified = classifyAndFilterKeywordItemsWithReasons(
             normalized,
             query,
             Boolean(watch.enable_typo_search),
             watch.aliases || ''
           );
-          const { kept, dropped } = applyExcludeFilter(
+          const { kept, dropped, excludedItems: kwExcluded } = applyExcludeFilterWithReasons(
             classified.kept,
             watch.exclude_keywords || ''
           );
           totalExcluded += classified.dropped + dropped;
+          excludedItems.push(...classified.excludedItems, ...kwExcluded);
           collected.push(...kept);
         }
       }
@@ -540,8 +553,12 @@ export class LiveEbayBrowseClient {
       const normalized = rawItems.map((raw) =>
         normalizeEbayItem(raw, 'Hidden/Aspect', marketplaceId)
       );
-      const { kept, dropped } = applyExcludeFilter(normalized, watch.exclude_keywords || '');
+      const { kept, dropped, excludedItems: kwExcluded } = applyExcludeFilterWithReasons(
+        normalized,
+        watch.exclude_keywords || ''
+      );
       totalExcluded += dropped;
+      excludedItems.push(...kwExcluded);
       collected.push(...kept);
     }
 
@@ -549,6 +566,7 @@ export class LiveEbayBrowseClient {
 
     return {
       items: deduped,
+      excluded_items: excludedItems,
       generated_typo_query: useMergedCall ? mergedKeywordQuery : generatedTypoQuery,
       formatted_aspect_filter: formattedAspectFilter,
       browse_filter: browseFilter,
@@ -557,6 +575,95 @@ export class LiveEbayBrowseClient {
       excluded_count: totalExcluded,
       api_calls_used: apiCallsUsed,
     };
+  }
+
+  /**
+   * Fetch a single live eBay listing by RESTful itemId ("v1|820436520873|0") or
+   * legacy numeric item number ("820436520873") for Troubleshooting inspection.
+   */
+  async getItemById(
+    marketplaceId: string,
+    rawInput: string
+  ): Promise<InspectedListingItem | null> {
+    const mp = getMarketplace(marketplaceId);
+    const trimmed = String(rawInput || '').trim();
+    const isRestful = /^v\d+\|\d+\|\d+$/i.test(trimmed);
+    const legacyId = extractLegacyItemId(trimmed);
+
+    if (!isRestful && !legacyId) {
+      return null;
+    }
+
+    const fetchUrl = isRestful
+      ? `${EBAY_BROWSE_ITEM_URL}${encodeURIComponent(trimmed)}`
+      : `${EBAY_BROWSE_LEGACY_ITEM_URL}?legacy_item_id=${encodeURIComponent(legacyId)}`;
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const token = await this.getAccessToken(attempt > 1);
+      this.recordApiCall();
+      const resp = await fetch(fetchUrl, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-EBAY-C-MARKETPLACE-ID': mp.id,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(15_000),
+      });
+
+      if (resp.status === 401 && attempt === 1) {
+        this.accessToken = null;
+        continue;
+      }
+
+      if (resp.status === 404) {
+        return null;
+      }
+
+      if (!resp.ok) {
+        const errText = await resp.text().catch(() => '');
+        throw new Error(
+          `eBay Browse getItem returned HTTP ${resp.status}${errText ? `: ${errText.slice(0, 160)}` : ''}`
+        );
+      }
+
+      const raw = (await resp.json()) as EbayRawItemSummary & {
+        legacyItemId?: string;
+        categoryId?: string;
+        categoryIdPath?: string;
+        categoryPath?: string;
+        itemEndDate?: string;
+        seller?: { username?: string };
+      };
+
+      const categoryIds = new Set<string>();
+      if (raw.categoryId) categoryIds.add(String(raw.categoryId).trim());
+      if (raw.categoryIdPath) {
+        for (const seg of String(raw.categoryIdPath).split('|')) {
+          const cleaned = seg.trim();
+          if (/^\d+$/.test(cleaned)) categoryIds.add(cleaned);
+        }
+      }
+
+      const normalized = normalizeEbayItem(
+        {
+          ...raw,
+          leafCategoryIds: Array.from(categoryIds),
+        },
+        'Normal',
+        mp.id
+      );
+
+      return {
+        ...normalized,
+        legacyItemId: String(raw.legacyItemId || legacyId || extractLegacyItemId(normalized.itemId)),
+        categoryPath: raw.categoryPath ? String(raw.categoryPath) : undefined,
+        itemEndDate: raw.itemEndDate ? String(raw.itemEndDate) : undefined,
+        sellerUsername: raw.seller?.username ? String(raw.seller.username) : undefined,
+      };
+    }
+
+    return null;
   }
 
   /**

@@ -5,11 +5,15 @@ import { fileURLToPath } from 'node:url';
 import {
   buildMarketplaceBatchChunks,
   buildMergedKeywordQuery,
+  buildTypoAliasQuery,
   DAILY_API_LIMIT,
   deduplicateListings,
+  diagnoseItemAgainstWatch,
   estimateDailyApiCalls,
-  filterItemsForWatchLocally,
+  extractLegacyItemId,
+  filterItemsForWatchLocallyWithReasons,
   formatAspectFilter,
+  formatListingDate,
   formatPollCycleLog,
   formatWatchPollLog,
   getMarketplace,
@@ -17,11 +21,17 @@ import {
   parseTimeToMinutes,
   resolveCurrentSchedule,
   type AppSettingsInput,
+  type ExcludedItemRecord,
+  type InspectedListingItem,
+  type ItemAuditEntry,
+  type ItemAuditOutcome,
   type LogEntry,
   type LogLevel,
+  type MatchSource,
   type PollScheduleProfile,
   type PreviewItem,
   type WatchConfig,
+  type WatchItemDiagnosis,
 } from './src/lib/ebayEngine.ts';
 import { WatchDatabase, type WatchInput } from './server/db.ts';
 import {
@@ -61,6 +71,10 @@ const MAX_LOG_ENTRIES = 300;
 const logEntries: LogEntry[] = [];
 let nextLogId = 1;
 
+const MAX_AUDIT_ENTRIES = 500;
+const itemAuditEntries: ItemAuditEntry[] = [];
+let nextAuditId = 1;
+
 function utcNowIso(): string {
   return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
@@ -75,6 +89,64 @@ function recordLog(level: LogLevel, source: string, message: string): void {
   });
   if (logEntries.length > MAX_LOG_ENTRIES) {
     logEntries.splice(0, logEntries.length - MAX_LOG_ENTRIES);
+  }
+}
+
+function recordItemAudit(input: {
+  cycleNumber: number;
+  source: 'poller' | 'preview';
+  watchId: number | null;
+  watchName: string;
+  marketplaceId: string;
+  item: PreviewItem;
+  outcome: ItemAuditOutcome;
+  matchSource: MatchSource | 'None';
+  reason: string;
+}): void {
+  const itemId = String(input.item.itemId || '').trim();
+  const legacyId = extractLegacyItemId(itemId);
+  const now = utcNowIso();
+  const reason = input.reason.slice(0, 320);
+
+  // Deduplicate repeated identical decisions (e.g. unchanged "seen" or "excluded" across poll cycles)
+  // by refreshing timestamp/cycle and moving to the tail so old alerted/excluded items aren't evicted.
+  const existingIdx = itemAuditEntries.findIndex(
+    (e) =>
+      e.source === input.source &&
+      e.watch_id === input.watchId &&
+      e.item_id === itemId &&
+      e.outcome === input.outcome &&
+      e.reason === reason
+  );
+  if (existingIdx !== -1) {
+    itemAuditEntries.splice(existingIdx, 1);
+  }
+
+  itemAuditEntries.push({
+    id: nextAuditId++,
+    timestamp: now,
+    cycle_number: input.cycleNumber,
+    source: input.source,
+    watch_id: input.watchId,
+    watch_name: input.watchName,
+    marketplace_id: input.marketplaceId,
+    item_id: itemId,
+    legacy_item_id: legacyId,
+    title: String(input.item.title || 'Untitled Listing').slice(0, 240),
+    price: input.item.price,
+    currency: String(input.item.currency || getMarketplace(input.marketplaceId).currency),
+    buying_options: Array.isArray(input.item.buyingOptions) ? input.item.buyingOptions : [],
+    condition: String(input.item.condition || ''),
+    category_ids: Array.isArray(input.item.categoryIds) ? input.item.categoryIds : [],
+    item_creation_date: String(input.item.itemCreationDate || ''),
+    item_web_url: String(input.item.itemWebUrl || ''),
+    outcome: input.outcome,
+    match_source: input.matchSource,
+    reason,
+  });
+
+  if (itemAuditEntries.length > MAX_AUDIT_ENTRIES) {
+    itemAuditEntries.splice(0, itemAuditEntries.length - MAX_AUDIT_ENTRIES);
   }
 }
 
@@ -361,19 +433,47 @@ async function processWatchItems(params: {
   cycleNumber: number;
   items: PreviewItem[];
   excludedCount: number;
+  excludedItems?: ExcludedItemRecord[];
   strategies: string[];
   durationMs: number;
 }): Promise<SingleWatchPollMetrics> {
-  const { watch, cycleNumber, items, excludedCount, strategies, durationMs } = params;
+  const { watch, cycleNumber, items, excludedCount, excludedItems = [], strategies, durationMs } = params;
   const itemIds = items.map((i) => i.itemId).filter(Boolean);
   const mp = getMarketplace(watch.marketplace_id);
   const topItem = items[0];
   const topItemPrice =
     topItem && topItem.price !== null ? `${topItem.symbol || mp.symbol}${topItem.price}` : undefined;
 
+  for (const ex of excludedItems) {
+    recordItemAudit({
+      cycleNumber,
+      source: 'poller',
+      watchId: watch.id,
+      watchName: watch.name,
+      marketplaceId: watch.marketplace_id,
+      item: ex.item,
+      outcome: 'excluded',
+      matchSource: 'None',
+      reason: ex.reason,
+    });
+  }
+
   if (!watch.seeded) {
     db.recordSeenItems(watch.id, itemIds);
     db.markWatchSeeded(watch.id);
+    for (const item of items) {
+      recordItemAudit({
+        cycleNumber,
+        source: 'poller',
+        watchId: watch.id,
+        watchName: watch.name,
+        marketplaceId: watch.marketplace_id,
+        item,
+        outcome: 'seeded',
+        matchSource: item.match_source,
+        reason: 'Seeded silently on first poll (existing listing recorded in seen_items)',
+      });
+    }
     recordLog(
       'INFO',
       'poller',
@@ -411,8 +511,27 @@ async function processWatchItems(params: {
     };
   }
 
-  const seen = db.getSeenItemIds(watch.id);
-  const newItems = items.filter((item) => item.itemId && !seen.has(item.itemId));
+  const seenMap = db.getSeenItemMap(watch.id);
+  const newItems: PreviewItem[] = [];
+  for (const item of items) {
+    if (!item.itemId) continue;
+    const seenAt = seenMap.get(item.itemId);
+    if (seenAt) {
+      recordItemAudit({
+        cycleNumber,
+        source: 'poller',
+        watchId: watch.id,
+        watchName: watch.name,
+        marketplaceId: watch.marketplace_id,
+        item,
+        outcome: 'seen',
+        matchSource: item.match_source,
+        reason: `Skipped: already in seen_items (first seen ${formatListingDate(seenAt) || seenAt})`,
+      });
+    } else {
+      newItems.push(item);
+    }
+  }
   const seenCount = Math.max(0, items.length - newItems.length);
 
   recordLog(
@@ -468,6 +587,17 @@ async function processWatchItems(params: {
       });
       db.recordSeenItems(watch.id, [item.itemId]);
       alertsSent += 1;
+      recordItemAudit({
+        cycleNumber,
+        source: 'poller',
+        watchId: watch.id,
+        watchName: watch.name,
+        marketplaceId: watch.marketplace_id,
+        item,
+        outcome: 'alerted',
+        matchSource: item.match_source,
+        reason: `Alert pushed to ntfy/${watch.ntfy_topic} (${priceLabel})`,
+      });
       recordLog(
         'INFO',
         'ntfy',
@@ -476,6 +606,17 @@ async function processWatchItems(params: {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       pollerState.lastError = `ntfy delivery failed for '${watch.name}': ${msg}`;
+      recordItemAudit({
+        cycleNumber,
+        source: 'poller',
+        watchId: watch.id,
+        watchName: watch.name,
+        marketplaceId: watch.marketplace_id,
+        item,
+        outcome: 'alert_failed',
+        matchSource: item.match_source,
+        reason: `ntfy delivery failed (not marked seen): ${msg}`,
+      });
       recordLog(
         'ERROR',
         'ntfy',
@@ -522,6 +663,7 @@ async function pollSingleWatch(
     cycleNumber,
     items: result.items,
     excludedCount: result.excluded_count,
+    excludedItems: result.excluded_items,
     strategies: result.strategies_executed,
     durationMs,
   });
@@ -738,9 +880,10 @@ async function runPollCycle(): Promise<number> {
         for (const watch of chunk.watches) {
           try {
             const prevErr = pollerState.lastError;
-            const localFiltered = filterItemsForWatchLocally(batchResult.items, watch);
+            const localFiltered = filterItemsForWatchLocallyWithReasons(batchResult.items, watch);
             let combinedItems = localFiltered.kept;
             let excludedCount = localFiltered.excluded;
+            const excludedItems: ExcludedItemRecord[] = [...localFiltered.excludedItems];
             const strategies: string[] = ['Batched'];
 
             const hasAspect = Boolean(formatAspectFilter(watch.category_ids, watch.aspect_filter));
@@ -751,6 +894,7 @@ async function runPollCycle(): Promise<number> {
               });
               combinedItems = deduplicateListings([...combinedItems, ...aspectRes.items]);
               excludedCount += aspectRes.excluded_count;
+              excludedItems.push(...aspectRes.excluded_items);
               strategies.push('Hidden/Aspect');
             }
 
@@ -759,6 +903,7 @@ async function runPollCycle(): Promise<number> {
               cycleNumber,
               items: combinedItems,
               excludedCount,
+              excludedItems,
               strategies,
               durationMs: batchResult.durationMs,
             });
@@ -1003,12 +1148,40 @@ async function startServer(): Promise<void> {
       });
       const elapsedMs = Date.now() - startedAt;
       const strat = result.strategies_executed.join('+') || 'Normal';
+      const previewLabel = params.query || params.aspect_filter || 'Preview';
+      for (const ex of result.excluded_items) {
+        recordItemAudit({
+          cycleNumber: 0,
+          source: 'preview',
+          watchId: null,
+          watchName: `Preview: ${previewLabel}`,
+          marketplaceId: params.marketplace_id,
+          item: ex.item,
+          outcome: 'excluded',
+          matchSource: 'None',
+          reason: ex.reason,
+        });
+      }
+      for (const item of result.items) {
+        recordItemAudit({
+          cycleNumber: 0,
+          source: 'preview',
+          watchId: null,
+          watchName: `Preview: ${previewLabel}`,
+          marketplaceId: params.marketplace_id,
+          item,
+          outcome: 'preview_shown',
+          matchSource: item.match_source,
+          reason: `Matched in Live Search Preview (${item.match_source})`,
+        });
+      }
       recordLog(
         'INFO',
         'preview',
         `Preview "${params.query || params.aspect_filter}" (${params.marketplace_id}): ${result.items.length} shown (${result.excluded_count} excluded) via ${strat} in ${elapsedMs}ms`
       );
-      res.json(result);
+      const { excluded_items: _internalExcluded, ...publicPreview } = result;
+      res.json(publicPreview);
     } catch (err) {
       const elapsedMs = Date.now() - startedAt;
       const msg = err instanceof Error ? err.message : 'Live eBay Browse API preview failed.';
@@ -1177,6 +1350,161 @@ async function startServer(): Promise<void> {
   app.delete('/api/logs', (_req: Request, res: Response) => {
     logEntries.length = 0;
     res.status(204).end();
+  });
+
+  app.get('/api/troubleshoot/audit', (req: Request, res: Response) => {
+    const rawQ = String(req.query.q ?? '').trim().toLowerCase();
+    const extractedQ = extractLegacyItemId(rawQ);
+    const rawWatchId = req.query.watch_id ? Number(req.query.watch_id) : null;
+    const rawOutcome = String(req.query.outcome ?? 'all').trim().toLowerCase();
+    const rawLimit = Number(req.query.limit ?? 150);
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(MAX_AUDIT_ENTRIES, Math.floor(rawLimit)))
+      : 150;
+
+    let filtered = itemAuditEntries;
+    if (rawWatchId !== null && Number.isInteger(rawWatchId) && rawWatchId > 0) {
+      filtered = filtered.filter((e) => e.watch_id === rawWatchId);
+    }
+    if (
+      rawOutcome === 'excluded' ||
+      rawOutcome === 'alerted' ||
+      rawOutcome === 'seen' ||
+      rawOutcome === 'seeded' ||
+      rawOutcome === 'preview_shown' ||
+      rawOutcome === 'alert_failed'
+    ) {
+      filtered = filtered.filter((e) => e.outcome === rawOutcome);
+    }
+    if (rawQ) {
+      filtered = filtered.filter((e) => {
+        const haystack = [
+          e.legacy_item_id,
+          e.item_id,
+          e.title,
+          e.reason,
+          e.watch_name,
+          e.marketplace_id,
+          e.category_ids.join(','),
+        ]
+          .join(' ')
+          .toLowerCase();
+        return haystack.includes(rawQ) || (extractedQ ? haystack.includes(extractedQ) : false);
+      });
+    }
+
+    const newestFirst = filtered.slice(-limit).reverse();
+    res.json({
+      entries: newestFirst,
+      total: itemAuditEntries.length,
+      filtered_total: filtered.length,
+      max_entries: MAX_AUDIT_ENTRIES,
+    });
+  });
+
+  app.delete('/api/troubleshoot/audit', (_req: Request, res: Response) => {
+    itemAuditEntries.length = 0;
+    res.status(204).end();
+  });
+
+  app.post('/api/troubleshoot/inspect-item', async (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawInput = String(body.item_input ?? '').trim();
+    const watchIdRaw = body.watch_id !== undefined && body.watch_id !== null && body.watch_id !== ''
+      ? Number(body.watch_id)
+      : null;
+
+    const legacyItemId = extractLegacyItemId(rawInput);
+    const isRestful = /^v\d+\|\d+\|\d+$/i.test(rawInput);
+    const restfulItemId = isRestful ? rawInput : legacyItemId ? `v1|${legacyItemId}|0` : '';
+
+    if (!legacyItemId && !isRestful) {
+      res.status(422).json({
+        detail: 'Enter a valid eBay item number (e.g. 820436520873), REST itemId (v1|820436520873|0), or eBay listing URL.',
+      });
+      return;
+    }
+
+    const allWatches = db.listWatches();
+    const targetWatches =
+      watchIdRaw !== null && Number.isInteger(watchIdRaw) && watchIdRaw > 0
+        ? allWatches.filter((w) => w.id === watchIdRaw)
+        : allWatches;
+
+    if (watchIdRaw !== null && targetWatches.length === 0) {
+      res.status(404).json({ detail: 'Selected watch not found.' });
+      return;
+    }
+
+    const settings = db.getSettings();
+    const primaryMarketplace = targetWatches[0]?.marketplace_id || 'EBAY_GB';
+
+    let item: InspectedListingItem | null = null;
+    let lookupStatus: 'found' | 'not_found' | 'unconfigured' | 'error' = 'unconfigured';
+    let lookupError: string | null = null;
+
+    if (!ebayClient.isConfigured()) {
+      lookupStatus = 'unconfigured';
+      lookupError =
+        'EBAY_CLIENT_ID and EBAY_CLIENT_SECRET are not configured on this server. Showing local SQLite seen_items and audit log matches only.';
+    } else {
+      try {
+        item = await ebayClient.getItemById(primaryMarketplace, isRestful ? rawInput : legacyItemId);
+        if (item) {
+          lookupStatus = 'found';
+        } else {
+          lookupStatus = 'not_found';
+          lookupError = `eBay Browse API returned 404 for item ${legacyItemId || rawInput} on ${primaryMarketplace} (listing may have ended, sold, or belong to another marketplace).`;
+        }
+      } catch (err) {
+        lookupStatus = 'error';
+        lookupError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    const watchDiagnoses: WatchItemDiagnosis[] = [];
+    for (const w of targetWatches) {
+      const seenRecord = db.findSeenItem(w.id, item?.itemId || restfulItemId || rawInput, legacyItemId);
+      let inferredCat = '';
+      if (
+        settings.auto_predict_category &&
+        !w.category_ids.trim() &&
+        w.query.trim() &&
+        buildTypoAliasQuery(w.query, w.enable_typo_search, w.aliases) &&
+        ebayClient.isConfigured()
+      ) {
+        inferredCat = await ebayClient.resolveDominantCategoryId(w.marketplace_id, w.query);
+      }
+      watchDiagnoses.push(
+        diagnoseItemAgainstWatch(item, w, {
+          seenAt: seenRecord?.seen_at ?? null,
+          inferredCategoryId: inferredCat,
+          autoPredictCategory: settings.auto_predict_category,
+        })
+      );
+    }
+
+    const auditMatches = itemAuditEntries
+      .filter((e) => {
+        if (watchIdRaw !== null && e.watch_id !== watchIdRaw) return false;
+        return (
+          (legacyItemId && (e.legacy_item_id === legacyItemId || e.item_id.includes(legacyItemId))) ||
+          (restfulItemId && e.item_id === restfulItemId)
+        );
+      })
+      .slice(-50)
+      .reverse();
+
+    res.json({
+      query_input: rawInput,
+      legacy_item_id: item?.legacyItemId || legacyItemId,
+      restful_item_id: item?.itemId || restfulItemId,
+      ebay_lookup_status: lookupStatus,
+      ebay_lookup_error: lookupError,
+      item,
+      watch_diagnoses: watchDiagnoses,
+      audit_matches: auditMatches,
+    });
   });
 
   if (process.env.NODE_ENV !== 'production') {

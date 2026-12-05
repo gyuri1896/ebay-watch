@@ -20,8 +20,9 @@ import { BrandLogo } from './components/BrandLogo';
 import { LogsPanel } from './components/LogsPanel';
 import { SettingsView } from './components/SettingsView';
 import { ManualView } from './components/ManualView';
+import { TroubleshootView } from './components/TroubleshootView';
 
-type ActiveTab = 'monitor' | 'settings' | 'manual' | 'files' | 'deploy';
+type ActiveTab = 'monitor' | 'settings' | 'manual' | 'troubleshoot' | 'files' | 'deploy';
 
 interface NotificationToast {
   id: number;
@@ -463,6 +464,19 @@ export default function App() {
             </button>
             <button
               type="button"
+              data-testid="nav-troubleshoot"
+              onClick={() => setActiveTab('troubleshoot')}
+              aria-current={activeTab === 'troubleshoot' ? 'page' : undefined}
+              className={`py-4 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'troubleshoot'
+                  ? 'border-sky-500 text-white'
+                  : 'border-transparent text-slate-400 hover:text-slate-100'
+              }`}
+            >
+              Troubleshoot
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab('files')}
               aria-current={activeTab === 'files' ? 'page' : undefined}
               className={`py-4 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
@@ -551,6 +565,8 @@ export default function App() {
         {activeTab === 'manual' && (
           <ManualView onNavigate={(tab) => setActiveTab(tab)} />
         )}
+
+        {activeTab === 'troubleshoot' && <TroubleshootView watches={watches} />}
 
         {activeTab === 'files' && <ProjectFilesView />}
 

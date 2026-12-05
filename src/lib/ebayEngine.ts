@@ -196,6 +196,86 @@ export interface LogsResponse {
   max_entries: number;
 }
 
+export type ItemAuditOutcome =
+  | 'alerted'
+  | 'seen'
+  | 'seeded'
+  | 'excluded'
+  | 'preview_shown'
+  | 'alert_failed';
+
+export interface ItemAuditEntry {
+  id: number;
+  timestamp: string;
+  cycle_number: number;
+  source: 'poller' | 'preview';
+  watch_id: number | null;
+  watch_name: string;
+  marketplace_id: string;
+  item_id: string;
+  legacy_item_id: string;
+  title: string;
+  price: number | null;
+  currency: string;
+  buying_options: string[];
+  condition: string;
+  category_ids: string[];
+  item_creation_date: string;
+  item_web_url: string;
+  outcome: ItemAuditOutcome;
+  match_source: MatchSource | 'None';
+  reason: string;
+}
+
+export interface ItemAuditResponse {
+  entries: ItemAuditEntry[];
+  total: number;
+  filtered_total: number;
+  max_entries: number;
+}
+
+export interface DiagnosticCheck {
+  rule: string;
+  status: 'pass' | 'fail' | 'warn' | 'info';
+  detail: string;
+}
+
+export interface WatchItemDiagnosis {
+  watch_id: number;
+  watch_name: string;
+  marketplace_id: string;
+  enabled: boolean;
+  seeded: boolean;
+  verdict: 'would_alert' | 'already_seen' | 'excluded' | 'paused' | 'unknown';
+  summary: string;
+  seen_at: string | null;
+  inferred_category_id?: string;
+  checks: DiagnosticCheck[];
+}
+
+export interface InspectedListingItem extends PreviewItem {
+  legacyItemId?: string;
+  categoryPath?: string;
+  itemEndDate?: string;
+  sellerUsername?: string;
+}
+
+export interface ItemInspectResponse {
+  query_input: string;
+  legacy_item_id: string;
+  restful_item_id: string;
+  ebay_lookup_status: 'found' | 'not_found' | 'unconfigured' | 'error';
+  ebay_lookup_error: string | null;
+  item: InspectedListingItem | null;
+  watch_diagnoses: WatchItemDiagnosis[];
+  audit_matches: ItemAuditEntry[];
+}
+
+export interface ExcludedItemRecord<T = PreviewItem> {
+  item: T;
+  reason: string;
+}
+
 const OCR_SWAPS: Record<string, string> = {
   '0': 'O',
   O: '0',
@@ -219,6 +299,31 @@ export function parseCsvTerms(raw: string): string[] {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+/**
+ * Extract the numeric legacy eBay item number from a raw ID ("820436520873"),
+ * RESTful Browse itemId ("v1|820436520873|0"), or full eBay listing URL
+ * ("https://www.ebay.co.uk/itm/820436520873?_skw=...").
+ */
+export function extractLegacyItemId(input: string): string {
+  const raw = String(input || '').trim();
+  if (!raw) return '';
+  if (/^\d{8,16}$/.test(raw)) return raw;
+
+  const restMatch = /^v\d+\|(\d{8,16})\|/i.exec(raw);
+  if (restMatch) return restMatch[1];
+
+  const itmMatch = /\/itm\/(?:[^/?#]+\/)?(\d{8,16})(?:[/?#]|$)/i.exec(raw);
+  if (itmMatch) return itmMatch[1];
+
+  const paramMatch = /[?&](?:item|itemId|legacy_item_id)=(\d{8,16})(?:&|$)/i.exec(raw);
+  if (paramMatch) return paramMatch[1];
+
+  const anyDigits = /\b(\d{9,15})\b/.exec(raw);
+  if (anyDigits) return anyDigits[1];
+
+  return '';
 }
 
 export function generateTypoVariants(query: string, maxVariants = 12): string[] {
@@ -588,36 +693,49 @@ export function filterItemsByTitleRelevance<T extends { title: string }>(
   return { kept, dropped };
 }
 
-export function applyExcludeFilter<T extends { title: string }>(
+export function applyExcludeFilterWithReasons<T extends { title: string }>(
   items: T[],
   excludeKeywords: string
-): { kept: T[]; dropped: number } {
+): { kept: T[]; dropped: number; excludedItems: Array<ExcludedItemRecord<T>> } {
   const excludes = parseCsvTerms(excludeKeywords).map((k) => k.toLowerCase());
-  if (excludes.length === 0) return { kept: items, dropped: 0 };
+  if (excludes.length === 0) return { kept: items, dropped: 0, excludedItems: [] };
 
   const kept: T[] = [];
-  let dropped = 0;
+  const excludedItems: Array<ExcludedItemRecord<T>> = [];
   for (const item of items) {
     const lower = item.title.toLowerCase();
-    if (excludes.some((kw) => lower.includes(kw))) {
-      dropped += 1;
+    const matchedKw = excludes.find((kw) => lower.includes(kw));
+    if (matchedKw) {
+      excludedItems.push({
+        item,
+        reason: `Excluded by keyword "${matchedKw}"`,
+      });
     } else {
       kept.push(item);
     }
   }
-  return { kept, dropped };
+  return { kept, dropped: excludedItems.length, excludedItems };
+}
+
+export function applyExcludeFilter<T extends { title: string }>(
+  items: T[],
+  excludeKeywords: string
+): { kept: T[]; dropped: number } {
+  const res = applyExcludeFilterWithReasons(items, excludeKeywords);
+  return { kept: res.kept, dropped: res.dropped };
 }
 
 /**
- * Option 1 classifier: classify items returned by a merged Normal + Typo/Alias
- * single Browse API call into 'Normal' vs 'Typo/Alias', dropping synonym spam.
+ * Option 1 classifier with per-item drop reasons for troubleshooting audit logs.
  */
-export function classifyAndFilterKeywordItems<T extends { title: string; match_source: MatchSource }>(
+export function classifyAndFilterKeywordItemsWithReasons<
+  T extends { title: string; match_source: MatchSource }
+>(
   items: T[],
   query: string,
   enableTypoSearch: boolean,
   aliases: string
-): { kept: T[]; dropped: number } {
+): { kept: T[]; dropped: number; excludedItems: Array<ExcludedItemRecord<T>> } {
   const cleanedQuery = normalizeWhitespace(query);
   const normalCandidates: string[] = [];
   if (cleanedQuery) {
@@ -639,21 +757,145 @@ export function classifyAndFilterKeywordItems<T extends { title: string; match_s
   }
 
   if (normalCandidates.length === 0 && typoCandidates.length === 0) {
-    return { kept: items, dropped: 0 };
+    return { kept: items, dropped: 0, excludedItems: [] };
   }
 
   const kept: T[] = [];
-  let dropped = 0;
+  const excludedItems: Array<ExcludedItemRecord<T>> = [];
+  const label = cleanedQuery || parseCsvTerms(aliases).slice(0, 3).join(', ');
+  const dropReason =
+    typoCandidates.length > 0
+      ? `Title did not match query "${label}" or its typo/alias variants`
+      : `Title did not match query "${label}"`;
+
   for (const item of items) {
     if (normalCandidates.some((phrase) => titleMatchesPhrase(item.title, phrase))) {
       kept.push({ ...item, match_source: 'Normal' });
     } else if (typoCandidates.some((phrase) => titleMatchesPhrase(item.title, phrase))) {
       kept.push({ ...item, match_source: 'Typo/Alias' });
     } else {
-      dropped += 1;
+      excludedItems.push({ item, reason: dropReason });
     }
   }
-  return { kept, dropped };
+  return { kept, dropped: excludedItems.length, excludedItems };
+}
+
+/**
+ * Option 1 classifier: classify items returned by a merged Normal + Typo/Alias
+ * single Browse API call into 'Normal' vs 'Typo/Alias', dropping synonym spam.
+ */
+export function classifyAndFilterKeywordItems<T extends { title: string; match_source: MatchSource }>(
+  items: T[],
+  query: string,
+  enableTypoSearch: boolean,
+  aliases: string
+): { kept: T[]; dropped: number } {
+  const res = classifyAndFilterKeywordItemsWithReasons(items, query, enableTypoSearch, aliases);
+  return { kept: res.kept, dropped: res.dropped };
+}
+
+/**
+ * Option 2 local filter with detailed exclusion reasons for items that matched
+ * this watch's title/keywords but failed price, buying option, condition,
+ * category, or exclude keyword rules.
+ */
+export function filterItemsForWatchLocallyWithReasons(
+  items: PreviewItem[],
+  watch: Pick<
+    WatchConfig,
+    | 'query'
+    | 'marketplace_id'
+    | 'min_price'
+    | 'max_price'
+    | 'buying_options'
+    | 'condition_ids'
+    | 'category_ids'
+    | 'enable_typo_search'
+    | 'aliases'
+    | 'exclude_keywords'
+  >
+): { kept: PreviewItem[]; excluded: number; excludedItems: Array<ExcludedItemRecord<PreviewItem>> } {
+  const mp = getMarketplace(watch.marketplace_id || 'EBAY_GB');
+  const allowedOptions = parseCsvTerms(watch.buying_options).map((o) => o.toUpperCase());
+  const allowedConditions = new Set(
+    parseCsvTerms(watch.condition_ids).filter((c) => /^\d+$/.test(c))
+  );
+  const allowedCategories = new Set(
+    parseCsvTerms(watch.category_ids).filter((c) => /^\d+$/.test(c))
+  );
+
+  // First classify by title relevance for this watch (unrelated watches' items are not counted as excluded)
+  const { kept: titleMatched } = classifyAndFilterKeywordItemsWithReasons(
+    items,
+    watch.query,
+    watch.enable_typo_search,
+    watch.aliases
+  );
+
+  const specMatched: PreviewItem[] = [];
+  const excludedItems: Array<ExcludedItemRecord<PreviewItem>> = [];
+
+  for (const item of titleMatched) {
+    const sym = item.symbol || mp.symbol;
+    if (watch.min_price !== null && (item.price === null || item.price < watch.min_price)) {
+      excludedItems.push({
+        item,
+        reason:
+          item.price === null
+            ? `Price unavailable (watch min is ${sym}${watch.min_price})`
+            : `Price ${sym}${item.price} is below watch min ${sym}${watch.min_price}`,
+      });
+      continue;
+    }
+    if (watch.max_price !== null && (item.price === null || item.price > watch.max_price)) {
+      excludedItems.push({
+        item,
+        reason:
+          item.price === null
+            ? `Price unavailable (watch max is ${sym}${watch.max_price})`
+            : `Price ${sym}${item.price} exceeds watch max ${sym}${watch.max_price}`,
+      });
+      continue;
+    }
+    if (allowedOptions.length > 0 && item.buyingOptions.length > 0) {
+      const upperOpts = item.buyingOptions.map((o) => o.toUpperCase());
+      if (!allowedOptions.some((req) => upperOpts.includes(req))) {
+        excludedItems.push({
+          item,
+          reason: `Buying options [${upperOpts.join(', ')}] not in watch [${allowedOptions.join(', ')}]`,
+        });
+        continue;
+      }
+    }
+    if (allowedConditions.size > 0 && item.conditionId) {
+      if (!allowedConditions.has(String(item.conditionId))) {
+        excludedItems.push({
+          item,
+          reason: `Condition ID ${item.conditionId} (${item.condition || 'Unknown'}) not in [${Array.from(allowedConditions).join(', ')}]`,
+        });
+        continue;
+      }
+    }
+    if (allowedCategories.size > 0 && Array.isArray(item.categoryIds) && item.categoryIds.length > 0) {
+      if (!item.categoryIds.some((cid) => allowedCategories.has(String(cid)))) {
+        excludedItems.push({
+          item,
+          reason: `Category [${item.categoryIds.join(', ')}] not in watch [${Array.from(allowedCategories).join(', ')}]`,
+        });
+        continue;
+      }
+    }
+    specMatched.push(item);
+  }
+
+  const { kept: afterExclude, dropped: excludeDropped, excludedItems: kwExcluded } =
+    applyExcludeFilterWithReasons(specMatched, watch.exclude_keywords);
+
+  return {
+    kept: deduplicateListings(afterExclude),
+    excluded: excludeDropped,
+    excludedItems: [...excludedItems, ...kwExcluded],
+  };
 }
 
 /**
@@ -674,56 +916,323 @@ export function filterItemsForWatchLocally(
     | 'enable_typo_search'
     | 'aliases'
     | 'exclude_keywords'
-  >
+  > & { marketplace_id?: string }
 ): { kept: PreviewItem[]; excluded: number } {
-  const allowedOptions = parseCsvTerms(watch.buying_options).map((o) => o.toUpperCase());
-  const allowedConditions = new Set(
-    parseCsvTerms(watch.condition_ids).filter((c) => /^\d+$/.test(c))
-  );
-  const allowedCategories = new Set(
-    parseCsvTerms(watch.category_ids).filter((c) => /^\d+$/.test(c))
-  );
+  const res = filterItemsForWatchLocallyWithReasons(items, {
+    ...watch,
+    marketplace_id: watch.marketplace_id || 'EBAY_GB',
+  });
+  return { kept: res.kept, excluded: res.excluded };
+}
 
-  // First classify by title relevance for this watch (unrelated watches' items are not counted as excluded)
-  const { kept: titleMatched } = classifyAndFilterKeywordItems(
-    items,
-    watch.query,
-    watch.enable_typo_search,
-    watch.aliases
-  );
+/**
+ * Evaluate a single live eBay listing against every filter rule of a watch and
+ * return structured pass/fail diagnostics explaining exactly why it matched,
+ * was excluded, or was suppressed as already seen.
+ */
+export function diagnoseItemAgainstWatch(
+  item: InspectedListingItem | null,
+  watch: WatchConfig,
+  options: {
+    seenAt?: string | null;
+    inferredCategoryId?: string;
+    autoPredictCategory?: boolean;
+  } = {}
+): WatchItemDiagnosis {
+  const checks: DiagnosticCheck[] = [];
+  const mp = getMarketplace(watch.marketplace_id);
+  const seenAt = options.seenAt ?? null;
+  const autoPredictCategory = options.autoPredictCategory !== false;
 
-  const specMatched: PreviewItem[] = [];
-  for (const item of titleMatched) {
-    if (watch.min_price !== null && (item.price === null || item.price < watch.min_price)) {
-      continue;
-    }
-    if (watch.max_price !== null && (item.price === null || item.price > watch.max_price)) {
-      continue;
-    }
-    if (allowedOptions.length > 0 && item.buyingOptions.length > 0) {
-      const upperOpts = item.buyingOptions.map((o) => o.toUpperCase());
-      if (!allowedOptions.some((req) => upperOpts.includes(req))) {
-        continue;
-      }
-    }
-    if (allowedConditions.size > 0 && item.conditionId) {
-      if (!allowedConditions.has(String(item.conditionId))) {
-        continue;
-      }
-    }
-    if (allowedCategories.size > 0 && Array.isArray(item.categoryIds) && item.categoryIds.length > 0) {
-      if (!item.categoryIds.some((cid) => allowedCategories.has(String(cid)))) {
-        continue;
-      }
-    }
-    specMatched.push(item);
+  if (!watch.enabled) {
+    checks.push({
+      rule: 'Watch Status',
+      status: 'warn',
+      detail: 'Watch is currently PAUSED and skipped by the background poller.',
+    });
+  } else {
+    checks.push({
+      rule: 'Watch Status',
+      status: 'pass',
+      detail: watch.seeded
+        ? 'Watch is active and seeded.'
+        : 'Watch is active and awaiting silent first-poll seeding.',
+    });
   }
 
-  const { kept: afterExclude, dropped: excludeDropped } = applyExcludeFilter(
-    specMatched,
-    watch.exclude_keywords
+  if (seenAt) {
+    checks.push({
+      rule: 'SQLite Deduplication (seen_items)',
+      status: 'warn',
+      detail: `Already recorded as seen on ${formatListingDate(seenAt) || seenAt}. Existing seen items never trigger repeat alerts.`,
+    });
+  } else {
+    checks.push({
+      rule: 'SQLite Deduplication (seen_items)',
+      status: 'pass',
+      detail: 'Not in seen_items for this watch (unseen).',
+    });
+  }
+
+  if (!item) {
+    return {
+      watch_id: watch.id,
+      watch_name: watch.name,
+      marketplace_id: watch.marketplace_id,
+      enabled: watch.enabled,
+      seeded: watch.seeded,
+      verdict: seenAt ? 'already_seen' : !watch.enabled ? 'paused' : 'unknown',
+      summary: seenAt
+        ? `Already recorded in seen_items (${formatListingDate(seenAt) || seenAt}).`
+        : 'Live eBay item details unavailable to evaluate filter rules.',
+      seen_at: seenAt,
+      inferred_category_id: options.inferredCategoryId || undefined,
+      checks,
+    };
+  }
+
+  const failedReasons: string[] = [];
+
+  // 1. Listing end date / ended check
+  if (item.itemEndDate) {
+    const endMs = Date.parse(item.itemEndDate);
+    if (Number.isFinite(endMs) && endMs < Date.now()) {
+      const detail = `Listing ended on ${formatListingDate(item.itemEndDate) || item.itemEndDate}.`;
+      checks.push({ rule: 'Listing Active', status: 'fail', detail });
+      failedReasons.push(detail);
+    }
+  }
+
+  // 2. Title & Keyword / Typo / Alias relevance
+  const cleanedQuery = normalizeWhitespace(watch.query);
+  const typoTerms =
+    watch.enable_typo_search && cleanedQuery ? generateTypoVariants(cleanedQuery) : [];
+  const aliasTerms = parseCsvTerms(watch.aliases);
+  const hasKeywordRules = Boolean(cleanedQuery || aliasTerms.length > 0);
+  const hasAspectRules = Boolean(formatAspectFilter(watch.category_ids, watch.aspect_filter));
+
+  if (hasKeywordRules) {
+    const normalCandidates = cleanedQuery ? [cleanedQuery] : [];
+    if (cleanedQuery && typoTerms.length === 0 && aliasTerms.length === 0) {
+      const joined = cleanedQuery.replace(/\s+/g, '');
+      if (joined.toLowerCase() !== cleanedQuery.toLowerCase()) normalCandidates.push(joined);
+    }
+    const typoCandidates = [...typoTerms, ...aliasTerms];
+    const matchedNormal = normalCandidates.find((p) => titleMatchesPhrase(item.title, p));
+    const matchedTypo = !matchedNormal
+      ? typoCandidates.find((p) => titleMatchesPhrase(item.title, p))
+      : undefined;
+
+    if (matchedNormal) {
+      checks.push({
+        rule: 'Title Relevance',
+        status: 'pass',
+        detail: `Matched Normal query "${matchedNormal}".`,
+      });
+    } else if (matchedTypo) {
+      checks.push({
+        rule: 'Title Relevance',
+        status: 'pass',
+        detail: `Matched Typo/Alias variant "${matchedTypo}".`,
+      });
+    } else if (hasAspectRules) {
+      checks.push({
+        rule: 'Title Relevance',
+        status: 'warn',
+        detail: `Title did not match "${cleanedQuery || aliasTerms.join(', ')}", but this watch also runs a keyword-less Aspect Filter.`,
+      });
+    } else {
+      const detail = `Title "${item.title}" does not match query "${cleanedQuery || aliasTerms.join(', ')}"${typoCandidates.length > 0 ? ' or its typo/alias variants' : ''}.`;
+      checks.push({ rule: 'Title Relevance', status: 'fail', detail });
+      failedReasons.push(`Title does not match "${cleanedQuery || aliasTerms.join(', ')}"`);
+    }
+  } else {
+    checks.push({
+      rule: 'Title Relevance',
+      status: 'info',
+      detail: 'Keyword-less Aspect watch (matches via Category ID + Aspect Filter).',
+    });
+  }
+
+  // 3. Exclude keywords
+  const excludes = parseCsvTerms(watch.exclude_keywords).map((k) => k.toLowerCase());
+  if (excludes.length > 0) {
+    const matchedEx = excludes.find((kw) => item.title.toLowerCase().includes(kw));
+    if (matchedEx) {
+      const detail = `Title contains excluded keyword "${matchedEx}".`;
+      checks.push({ rule: 'Exclude Keywords', status: 'fail', detail });
+      failedReasons.push(detail);
+    } else {
+      checks.push({
+        rule: 'Exclude Keywords',
+        status: 'pass',
+        detail: `None of [${excludes.join(', ')}] found in title.`,
+      });
+    }
+  }
+
+  // 4. Currency / Price range
+  if (watch.min_price !== null || watch.max_price !== null) {
+    const sym = item.symbol || mp.symbol;
+    if (item.currency && item.currency.toUpperCase() !== mp.currency.toUpperCase()) {
+      const detail = `Listing currency ${item.currency} differs from ${watch.marketplace_id} filter currency ${mp.currency}.`;
+      checks.push({ rule: 'Price & Currency', status: 'warn', detail });
+    }
+    if (item.price === null) {
+      const detail = `Browse API returned no numeric price (watch requires ${watch.min_price ?? 'any'}..${watch.max_price ?? 'any'} ${mp.currency}).`;
+      checks.push({ rule: 'Price Range', status: 'fail', detail });
+      failedReasons.push(detail);
+    } else if (watch.min_price !== null && item.price < watch.min_price) {
+      const detail = `Browse API price ${sym}${item.price} ${item.currency} is below Min Price ${mp.symbol}${watch.min_price}.`;
+      checks.push({ rule: 'Price Range', status: 'fail', detail });
+      failedReasons.push(detail);
+    } else if (watch.max_price !== null && item.price > watch.max_price) {
+      const overBy = Number((item.price - watch.max_price).toFixed(2));
+      const feeHint =
+        overBy <= 50 && watch.marketplace_id === 'EBAY_GB'
+          ? ' (Note: eBay UK Browse API prices can include Buyer Protection fees slightly above the web price.)'
+          : '';
+      const detail = `Browse API price ${sym}${item.price} ${item.currency} exceeds Max Price ${mp.symbol}${watch.max_price} by ${mp.symbol}${overBy}.${feeHint}`;
+      checks.push({ rule: 'Price Range', status: 'fail', detail });
+      failedReasons.push(`Price ${sym}${item.price} exceeds Max Price ${mp.symbol}${watch.max_price}`);
+    } else {
+      checks.push({
+        rule: 'Price Range',
+        status: 'pass',
+        detail: `Browse API price ${sym}${item.price} ${item.currency} is within ${watch.min_price !== null ? `${mp.symbol}${watch.min_price}` : 'any'} – ${watch.max_price !== null ? `${mp.symbol}${watch.max_price}` : 'any'}.`,
+      });
+    }
+  } else {
+    checks.push({
+      rule: 'Price Range',
+      status: 'pass',
+      detail: 'No min/max price limits set on this watch.',
+    });
+  }
+
+  // 5. Buying options
+  const allowedOptions = parseCsvTerms(watch.buying_options).map((o) => o.toUpperCase());
+  if (allowedOptions.length > 0) {
+    const itemOpts = item.buyingOptions.map((o) => o.toUpperCase());
+    if (itemOpts.length === 0) {
+      checks.push({
+        rule: 'Buying Options',
+        status: 'info',
+        detail: `Watch allows [${allowedOptions.join(', ')}]; item payload omitted buyingOptions.`,
+      });
+    } else if (allowedOptions.some((req) => itemOpts.includes(req))) {
+      checks.push({
+        rule: 'Buying Options',
+        status: 'pass',
+        detail: `Listing options [${itemOpts.join(', ')}] match watch [${allowedOptions.join(', ')}].`,
+      });
+    } else {
+      const detail = `Listing options [${itemOpts.join(', ')}] do not match watch [${allowedOptions.join(', ')}].`;
+      checks.push({ rule: 'Buying Options', status: 'fail', detail });
+      failedReasons.push(detail);
+    }
+  }
+
+  // 6. Condition IDs
+  const allowedConditions = parseCsvTerms(watch.condition_ids).filter((c) => /^\d+$/.test(c));
+  if (allowedConditions.length > 0) {
+    if (!item.conditionId) {
+      checks.push({
+        rule: 'Condition IDs',
+        status: 'warn',
+        detail: `Watch requires [${allowedConditions.join(', ')}], but listing has no conditionId (${item.condition || 'N/A'}).`,
+      });
+    } else if (allowedConditions.includes(String(item.conditionId))) {
+      checks.push({
+        rule: 'Condition IDs',
+        status: 'pass',
+        detail: `Condition ID ${item.conditionId} (${item.condition || 'Match'}) is allowed.`,
+      });
+    } else {
+      const detail = `Condition ID ${item.conditionId} (${item.condition || 'Unknown'}) is not in watch Condition IDs [${allowedConditions.join(', ')}].`;
+      checks.push({ rule: 'Condition IDs', status: 'fail', detail });
+      failedReasons.push(detail);
+    }
+  }
+
+  // 7. Category IDs (manual OR auto-predicted dominant category)
+  const manualCats = parseCsvTerms(watch.category_ids).filter((c) => /^\d+$/.test(c));
+  const itemCats = Array.isArray(item.categoryIds) ? item.categoryIds.map(String) : [];
+  const usesOrQuery = Boolean(
+    buildTypoAliasQuery(watch.query, watch.enable_typo_search, watch.aliases)
   );
-  return { kept: deduplicateListings(afterExclude), excluded: excludeDropped };
+  const inferredCat = (options.inferredCategoryId || '').trim();
+
+  if (manualCats.length > 0) {
+    if (itemCats.length === 0) {
+      checks.push({
+        rule: 'Category IDs (Manual)',
+        status: 'info',
+        detail: `Watch restricts to [${manualCats.join(', ')}]; item payload omitted category IDs.`,
+      });
+    } else if (itemCats.some((cid) => manualCats.includes(cid))) {
+      checks.push({
+        rule: 'Category IDs (Manual)',
+        status: 'pass',
+        detail: `Listing category [${itemCats.join(', ')}]${item.categoryPath ? ` (${item.categoryPath})` : ''} matches manual Category IDs [${manualCats.join(', ')}].`,
+      });
+    } else {
+      const detail = `Listing category [${itemCats.join(', ')}]${item.categoryPath ? ` (${item.categoryPath})` : ''} is outside manual Category IDs [${manualCats.join(', ')}].`;
+      checks.push({ rule: 'Category IDs (Manual)', status: 'fail', detail });
+      failedReasons.push(`Category [${itemCats.join(', ')}] outside manual [${manualCats.join(', ')}]`);
+    }
+  } else if (autoPredictCategory && usesOrQuery && inferredCat) {
+    if (itemCats.length > 0 && !itemCats.includes(inferredCat)) {
+      const detail = `Listing category [${itemCats.join(', ')}]${item.categoryPath ? ` (${item.categoryPath})` : ''} differs from Auto-Predicted Dominant Category ${inferredCat}. Uncheck "Auto-Predict Dominant Category ID" in Settings to include cross-category listings.`;
+      checks.push({ rule: 'Category IDs (Auto-Predicted)', status: 'fail', detail });
+      failedReasons.push(`Category [${itemCats.join(', ')}] blocked by Auto-Predicted ${inferredCat}`);
+    } else {
+      checks.push({
+        rule: 'Category IDs (Auto-Predicted)',
+        status: 'pass',
+        detail: `Listing category [${itemCats.join(', ') || inferredCat}]${item.categoryPath ? ` (${item.categoryPath})` : ''} matches Auto-Predicted Dominant Category ${inferredCat}.`,
+      });
+    }
+  } else {
+    checks.push({
+      rule: 'Category IDs',
+      status: 'pass',
+      detail: itemCats.length > 0
+        ? `No category restriction active (listing is in [${itemCats.join(', ')}]${item.categoryPath ? ` — ${item.categoryPath}` : ''}).`
+        : 'No category restriction active.',
+    });
+  }
+
+  let verdict: WatchItemDiagnosis['verdict'];
+  let summary: string;
+  if (failedReasons.length > 0) {
+    verdict = 'excluded';
+    summary = `Excluded: ${failedReasons[0]}`;
+  } else if (seenAt) {
+    verdict = 'already_seen';
+    summary = `Matches all rules, but already recorded in seen_items (${formatListingDate(seenAt) || seenAt}).`;
+  } else if (!watch.enabled) {
+    verdict = 'paused';
+    summary = 'Matches all rules, but this watch is currently paused.';
+  } else {
+    verdict = 'would_alert';
+    summary = watch.seeded
+      ? 'Matches all rules and is unseen — will alert if returned in eBay newlyListed results (top 20 per poll).'
+      : 'Matches all rules — will be silently seeded on this watch’s first poll.';
+  }
+
+  return {
+    watch_id: watch.id,
+    watch_name: watch.name,
+    marketplace_id: watch.marketplace_id,
+    enabled: watch.enabled,
+    seeded: watch.seeded,
+    verdict,
+    summary,
+    seen_at: seenAt,
+    inferred_category_id: inferredCat || undefined,
+    checks,
+  };
 }
 
 export interface WatchBatchChunk<T> {

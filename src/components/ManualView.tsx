@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { BookOpen, ArrowUpRight } from 'lucide-react';
 
 interface ManualViewProps {
-  onNavigate?: (tab: 'monitor' | 'settings') => void;
+  onNavigate?: (tab: 'monitor' | 'settings' | 'troubleshoot') => void;
 }
 
 interface ManualSectionLink {
@@ -17,7 +17,8 @@ const SECTIONS: ManualSectionLink[] = [
   { id: 'quota-optimizers', label: '04. API Quota Optimizers' },
   { id: 'polling-schedules', label: '05. Polling Schedules' },
   { id: 'poller-quota-db', label: '06. Poller, Quota & SQLite' },
-  { id: 'env-reference', label: '07. Environment Variables' },
+  { id: 'troubleshooting', label: '07. Troubleshooting & Audit' },
+  { id: 'env-reference', label: '08. Environment Variables' },
 ];
 
 export function ManualView({ onNavigate }: ManualViewProps) {
@@ -84,6 +85,14 @@ export function ManualView({ onNavigate }: ManualViewProps) {
               className="w-full inline-flex items-center justify-between px-3 py-2 rounded-lg border border-slate-700 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors"
             >
               <span>Open Poller Settings</span>
+              <ArrowUpRight className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('troubleshoot')}
+              className="w-full inline-flex items-center justify-between px-3 py-2 rounded-lg border border-slate-700 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors"
+            >
+              <span>Open Troubleshoot</span>
               <ArrowUpRight className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
             </button>
           </div>
@@ -389,11 +398,38 @@ export function ManualView({ onNavigate }: ManualViewProps) {
           </div>
         </section>
 
-        {/* 07. Environment Variables Reference */}
+        {/* 07. Troubleshooting & Item Audit */}
+        <section id="troubleshooting" className="p-6 sm:p-8 scroll-mt-6 space-y-5">
+          <div>
+            <h2 className="text-lg font-semibold text-white tracking-tight">
+              07. Troubleshooting &amp; Item Evaluation Audit
+            </h2>
+            <p className="text-sm text-slate-400 mt-1 leading-relaxed max-w-3xl">
+              Use the <strong className="text-white">Troubleshoot</strong> tab whenever a listing you saw on eBay did not trigger an alert, or to verify exactly why items were excluded during a poll or preview.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-xs text-slate-300 leading-relaxed">
+            <div className="space-y-1.5">
+              <h3 className="text-sm font-semibold text-white">Live Item ID / URL Inspector</h3>
+              <p>
+                Paste any eBay item number (e.g., <code className="font-mono text-sky-300">820436520873</code>), RESTful ID, or listing URL and click <strong className="text-white">Inspect Item</strong>. The inspector fetches the live listing directly from eBay&apos;s Browse API (showing exact Browse API price, category IDs, condition ID, and buying options—even if eBay&apos;s server-side search filter excluded it), checks SQLite <code className="font-mono text-slate-200">seen_items</code>, and runs a pass/fail check against every rule on your watches (including eBay UK Buyer Protection fee differences and Auto-Predicted Category IDs).
+              </p>
+            </div>
+            <div className="space-y-1.5">
+              <h3 className="text-sm font-semibold text-white">Searchable Evaluation Audit Log</h3>
+              <p>
+                Tracks the latest 500 per-item decisions in memory (zero disk bloat) across every background poll cycle and Live Search Preview. Filter instantly by item number, title, watch, exclusion reason, or outcome (<span className="text-rose-300">Excluded</span>, <span className="text-emerald-300">Alerted</span>, <span className="text-sky-300">Already Seen</span>, <span className="text-indigo-300">Seeded</span>, <span className="text-cyan-300">Preview</span>, or <span className="text-rose-300">Failed</span>), and click <strong className="text-white">Inspect</strong> on any row to run a full rule breakdown.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        {/* 08. Environment Variables Reference */}
         <section id="env-reference" className="p-6 sm:p-8 scroll-mt-6 space-y-5">
           <div>
             <h2 className="text-lg font-semibold text-white tracking-tight">
-              07. Environment Variables &amp; Docker Reference
+              08. Environment Variables &amp; Docker Reference
             </h2>
             <p className="text-sm text-slate-400 mt-1 leading-relaxed max-w-3xl">
               Configure these variables in your Dockge stack <code className="font-mono text-slate-200">docker-compose.yml</code> or <code className="font-mono text-slate-200">.env</code> file. Polling intervals and optimizers configured in the <strong className="text-white">Settings</strong> tab are persisted in SQLite and override the fallback <code className="font-mono text-slate-200">POLL_INTERVAL_SECONDS</code>.
