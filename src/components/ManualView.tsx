@@ -240,9 +240,9 @@ export function ManualView({ onNavigate }: ManualViewProps) {
             </div>
 
             <div className="space-y-1">
-              <h3 className="text-sm font-semibold text-white">Auto-Predicted Dominant Category ID (24h Cache)</h3>
+              <h3 className="text-sm font-semibold text-white">Auto-Predicted Dominant Category ID (Optional, 24h Cache)</h3>
               <p>
-                On a plain search like <code className="font-mono text-slate-200">q=RTX 5090</code>, eBay automatically narrows results to the dominant category (<code className="font-mono text-sky-300">27386</code> Graphics Cards, excluding Laptops <code className="font-mono">177</code>). However, whenever a query uses boolean OR parentheses like <code className="font-mono text-slate-200">(&quot;RTX 5090&quot;,RTX5090,...)</code> with blank Category IDs, eBay disables automatic category prediction and searches all categories. To prevent cross-category noise (like gaming laptops), eBay Watch runs 1 lightweight <code className="font-mono text-slate-200">limit=1</code> refinement lookup per query, extracts eBay&apos;s <code className="font-mono text-slate-200">dominantCategoryId</code>, caches it in memory for 24 hours, and applies it to OR-queries automatically. Setting <strong className="text-white">Category IDs</strong> manually always takes precedence and skips the lookup.
+                On a plain search like <code className="font-mono text-slate-200">q=RTX 5090</code>, eBay automatically narrows results to the dominant category (<code className="font-mono text-sky-300">27386</code> Graphics Cards, excluding Laptops <code className="font-mono">177</code>). However, whenever a query uses boolean OR parentheses like <code className="font-mono text-slate-200">(&quot;RTX 5090&quot;,RTX5090,...)</code> with blank Category IDs, eBay disables automatic category prediction and searches all categories. When <strong className="text-white">Auto-Predict Dominant Category ID</strong> is enabled in <strong className="text-white">Settings</strong> (default ON), eBay Watch runs 1 lightweight <code className="font-mono text-slate-200">limit=1</code> refinement lookup per query, caches eBay&apos;s <code className="font-mono text-slate-200">dominantCategoryId</code> in memory for 24 hours, and applies it to OR-queries automatically. Uncheck it in <strong className="text-white">Settings</strong> whenever you want cross-category listings (such as gaming laptops, bundles, or miscategorized bargains) to remain visible. Setting <strong className="text-white">Category IDs</strong> manually on a watch always takes precedence and skips the lookup.
               </p>
             </div>
 
@@ -262,7 +262,7 @@ export function ManualView({ onNavigate }: ManualViewProps) {
               04. API Quota Optimizers (Settings Tab)
             </h2>
             <p className="text-sm text-slate-400 mt-1 leading-relaxed max-w-3xl">
-              eBay&apos;s standard Production Browse API quota is <span className="font-mono tabular-nums text-white">5,000</span> calls per rolling 24 hours. All three optimizers in the <strong className="text-white">Settings</strong> tab are saved in SQLite and update the live poller immediately without restarting Docker.
+              eBay&apos;s standard Production Browse API quota is <span className="font-mono tabular-nums text-white">5,000</span> calls per rolling 24 hours. All search &amp; quota settings in the <strong className="text-white">Settings</strong> tab are saved in SQLite and update the live poller immediately without restarting Docker.
             </p>
           </div>
 
@@ -289,13 +289,24 @@ export function ManualView({ onNavigate }: ManualViewProps) {
                 </tr>
                 <tr>
                   <td className="py-3 pr-4 font-medium text-white whitespace-nowrap">
+                    Auto-Predict Dominant Category ID
+                  </td>
+                  <td className="py-3 pr-4 font-mono text-cyan-400 whitespace-nowrap">ON (Optional)</td>
+                  <td className="py-3 leading-relaxed">
+                    <strong className="text-white">Checked (ON):</strong> When <code className="font-mono text-slate-200">Category IDs</code> is left blank on an OR-query (typos/aliases or regional batching), resolves eBay&apos;s dominant leaf category via 1 cached (24h) <code className="font-mono text-slate-200">limit=1</code> lookup to prevent unrelated categories (e.g., gaming laptops in a GPU search).
+                    <br />
+                    <strong className="text-white">Unchecked (OFF):</strong> Skips automatic category narrowing so uncategorized OR-queries and batches search all categories—useful if you also want to spot laptops, bundles, or miscategorized deals. Explicit <code className="font-mono text-slate-200">Category IDs</code> on any watch always override this setting.
+                  </td>
+                </tr>
+                <tr>
+                  <td className="py-3 pr-4 font-medium text-white whitespace-nowrap">
                     Option 2: Bundle Watches by eBay Region
                   </td>
                   <td className="py-3 pr-4 font-mono text-slate-400 whitespace-nowrap">OFF (Optional)</td>
                   <td className="py-3 leading-relaxed">
                     Combines multiple seeded keyword watches sharing the same marketplace (e.g., 3 <code className="font-mono">EBAY_GB</code> watches) into 1 single-page <code className="font-mono text-slate-200">limit=200</code> call (zero pagination, automatically split into chunks if &gt;20 OR-terms or &gt;320 chars).
                     <br />
-                    Uses the widest safe price range, buying options, conditions, and union of category IDs (explicit or auto-predicted) on the API call, then strictly enforces each watch&apos;s own exact price, category, condition, buying options, title relevance, and excludes locally. First-run seeding stays 1-by-1 per watch. Note: if one watch is in a very high-volume category, its volume shares the 200-item page.
+                    Uses the widest safe price range, buying options, conditions, and union of category IDs (explicit, or auto-predicted when enabled) on the API call, then strictly enforces each watch&apos;s own exact price, category, condition, buying options, title relevance, and excludes locally. First-run seeding stays 1-by-1 per watch. Note: if one watch is in a very high-volume category, its volume shares the 200-item page.
                   </td>
                 </tr>
                 <tr>

@@ -107,6 +107,7 @@ export function SettingsView({
   onSave,
 }: SettingsViewProps) {
   const [mergeNormalAndTypo, setMergeNormalAndTypo] = useState<boolean>(true);
+  const [autoPredictCategory, setAutoPredictCategory] = useState<boolean>(true);
   const [batchSameMarketplace, setBatchSameMarketplace] = useState<boolean>(false);
   const [aspectEvery, setAspectEvery] = useState<number>(3);
   const [timezone, setTimezone] = useState<string>('UTC');
@@ -118,6 +119,7 @@ export function SettingsView({
   useEffect(() => {
     if (!settings) return;
     setMergeNormalAndTypo(settings.merge_normal_and_typo !== false);
+    setAutoPredictCategory(settings.auto_predict_category !== false);
     setBatchSameMarketplace(Boolean(settings.batch_same_marketplace));
     setAspectEvery(Math.max(1, Math.min(20, settings.aspect_poll_every_n_cycles || 3)));
     setTimezone(settings.schedule_timezone || 'UTC');
@@ -233,6 +235,7 @@ export function SettingsView({
   const handleReset = () => {
     if (!settings) return;
     setMergeNormalAndTypo(settings.merge_normal_and_typo !== false);
+    setAutoPredictCategory(settings.auto_predict_category !== false);
     setBatchSameMarketplace(Boolean(settings.batch_same_marketplace));
     setAspectEvery(Math.max(1, Math.min(20, settings.aspect_poll_every_n_cycles || 3)));
     setTimezone(settings.schedule_timezone || 'UTC');
@@ -267,6 +270,7 @@ export function SettingsView({
     try {
       const ok = await onSave({
         merge_normal_and_typo: mergeNormalAndTypo,
+        auto_predict_category: autoPredictCategory,
         batch_same_marketplace: batchSameMarketplace,
         aspect_poll_every_n_cycles: aspectEvery,
         schedule_timezone: timezone,
@@ -393,6 +397,14 @@ export function SettingsView({
                   : 'Normal + Typo/Alias split (2 calls)'}
               </li>
               <li>
+                <span className={autoPredictCategory ? 'text-cyan-400 font-medium' : 'text-slate-400 font-medium'}>
+                  Auto-Category:
+                </span>{' '}
+                {autoPredictCategory
+                  ? 'Dominant category ON (24h cache)'
+                  : 'OFF (all categories shown)'}
+              </li>
+              <li>
                 <span className={batchSameMarketplace ? 'text-sky-400 font-medium' : 'text-slate-400 font-medium'}>
                   Option 2:
                 </span>{' '}
@@ -459,7 +471,7 @@ export function SettingsView({
                 className="mt-1 w-4 h-4 rounded border-slate-600 bg-[#0B0F17] accent-emerald-500 shrink-0"
               />
             </label>
-            <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
+            <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between gap-2 text-[0.6875rem] font-mono text-slate-400">
               <span>
                 {batchSameMarketplace
                   ? 'Bundled regions always combine keyword + typo terms'
@@ -472,6 +484,42 @@ export function SettingsView({
                   Saves {(unmergedDailyCalls - estimatedDailyCalls).toLocaleString()} calls/day
                 </span>
               )}
+            </div>
+          </div>
+
+          {/* Auto-Predicted Dominant Category ID */}
+          <div className="p-4 rounded-lg bg-[#0B0F17] border border-slate-800 space-y-2.5">
+            <label
+              htmlFor="setting-auto-predict-category"
+              className="flex items-start justify-between gap-3 cursor-pointer"
+            >
+              <div>
+                <span className="text-sm font-medium text-white block">
+                  Auto-Predict Dominant Category ID (Optional)
+                </span>
+                <span className="text-xs text-slate-400 block mt-0.5 leading-relaxed">
+                  When a watch leaves <code className="font-mono text-slate-300">Category IDs</code> blank on an OR-query (typos/aliases or regional batching), runs 1 cached (24h) lookup to narrow to eBay&apos;s dominant category (e.g. Graphics Cards <code className="font-mono text-slate-300">27386</code>). Uncheck to include cross-category listings like laptops, bundles, or miscategorized bargains.
+                </span>
+              </div>
+              <input
+                id="setting-auto-predict-category"
+                data-testid="setting-auto-predict-category"
+                type="checkbox"
+                checked={autoPredictCategory}
+                onChange={(e) => {
+                  setAutoPredictCategory(e.target.checked);
+                  setIsDirty(true);
+                }}
+                className="mt-1 w-4 h-4 rounded border-slate-600 bg-[#0B0F17] accent-cyan-500 shrink-0"
+              />
+            </label>
+            <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between gap-2 text-[0.6875rem] font-mono text-slate-400">
+              <span>
+                {autoPredictCategory
+                  ? 'Locks OR-queries to dominant category (24h cache)'
+                  : 'Searches all categories when Category IDs is blank'}
+              </span>
+              <span className="text-slate-500 shrink-0">Manual IDs always win</span>
             </div>
           </div>
 

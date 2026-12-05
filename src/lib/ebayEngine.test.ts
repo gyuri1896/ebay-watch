@@ -648,6 +648,7 @@ test('WatchDatabase seeds default All Day 60s schedule and persists updated sett
   try {
     const initial = db.getSettings();
     assert.equal(initial.merge_normal_and_typo, true);
+    assert.equal(initial.auto_predict_category, true);
     assert.equal(initial.batch_same_marketplace, false);
     assert.equal(initial.aspect_poll_every_n_cycles, 3);
     assert.equal(initial.schedule_timezone, 'UTC');
@@ -659,6 +660,7 @@ test('WatchDatabase seeds default All Day 60s schedule and persists updated sett
 
     const saved = db.saveSettings({
       merge_normal_and_typo: false,
+      auto_predict_category: false,
       batch_same_marketplace: true,
       aspect_poll_every_n_cycles: 5,
       schedule_timezone: 'Europe/London',
@@ -668,6 +670,7 @@ test('WatchDatabase seeds default All Day 60s schedule and persists updated sett
       ],
     });
     assert.equal(saved.merge_normal_and_typo, false);
+    assert.equal(saved.auto_predict_category, false);
     assert.equal(saved.batch_same_marketplace, true);
     assert.equal(saved.aspect_poll_every_n_cycles, 5);
     assert.equal(saved.schedule_timezone, 'Europe/London');
@@ -677,6 +680,7 @@ test('WatchDatabase seeds default All Day 60s schedule and persists updated sett
 
     const reloaded = db.getSettings();
     assert.equal(reloaded.merge_normal_and_typo, false);
+    assert.equal(reloaded.auto_predict_category, false);
     assert.equal(reloaded.batch_same_marketplace, true);
     assert.equal(reloaded.profiles.length, 2);
   } finally {

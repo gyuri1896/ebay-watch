@@ -348,6 +348,7 @@ class PollScheduleProfileModel(BaseModel):
 
 class AppSettingsUpdate(BaseModel):
     merge_normal_and_typo: bool = Field(default=True)
+    auto_predict_category: bool = Field(default=True)
     batch_same_marketplace: bool = Field(default=False)
     aspect_poll_every_n_cycles: int = Field(default=3, ge=1, le=20)
     schedule_timezone: str = Field(default="UTC", min_length=1, max_length=64)
@@ -620,6 +621,7 @@ async def _poll_single_watch(
     cycle_number: int,
     include_aspect: bool = True,
     merge_normal_and_typo: bool = True,
+    auto_predict_category: bool = True,
 ) -> dict[str, int]:
     loop = asyncio.get_running_loop()
     started = loop.time()
@@ -631,6 +633,7 @@ async def _poll_single_watch(
         include_keyword=True,
         include_aspect=effective_aspect,
         merge_normal_and_typo=merge_normal_and_typo,
+        auto_predict_category=auto_predict_category,
     )
     elapsed_ms = int(round((loop.time() - started) * 1000))
     return await _process_watch_items(
@@ -729,6 +732,7 @@ async def poll_loop() -> None:
                                 cycle_number,
                                 include_aspect=inc_aspect,
                                 merge_normal_and_typo=bool(settings.get("merge_normal_and_typo", True)),
+                                auto_predict_category=bool(settings.get("auto_predict_category", True)),
                             )
                             total_matched += metrics["matched"]
                             total_excluded += metrics["excluded"]
@@ -765,8 +769,13 @@ async def poll_loop() -> None:
                             )
                         ]
                         seeded_keyword: list[dict[str, Any]] = []
+                        auto_predict_cat = bool(settings.get("auto_predict_category", True))
                         for w in seeded_keyword_raw:
-                            if not (w.get("category_ids") or "").strip() and (w.get("query") or "").strip():
+                            if (
+                                auto_predict_cat
+                                and not (w.get("category_ids") or "").strip()
+                                and (w.get("query") or "").strip()
+                            ):
                                 inferred_cat = await ebay_client.resolve_dominant_category_id(
                                     w["marketplace_id"], w["query"]
                                 )
@@ -1063,6 +1072,7 @@ async def api_preview_search(payload: PreviewRequest) -> dict[str, Any]:
             payload.model_dump(),
             limit=10,
             merge_normal_and_typo=bool(settings.get("merge_normal_and_typo", True)),
+            auto_predict_category=bool(settings.get("auto_predict_category", True)),
         )
         elapsed_ms = int(round((loop.time() - started) * 1000))
         strat = "+".join(result.get("strategies_executed") or ["Normal"])
@@ -1175,8 +1185,9 @@ async def api_save_settings(payload: AppSettingsUpdate) -> dict[str, Any]:
         fallback_seconds=POLL_INTERVAL_SECONDS,
     )
     settings_logger.info(
-        'Settings saved: merge_normal_typo=%s, batching=%s, aspect_every=%sx, tz=%s, windows=%s (active: "%s" @ %ss)',
+        'Settings saved: merge_normal_typo=%s, auto_predict_cat=%s, batching=%s, aspect_every=%sx, tz=%s, windows=%s (active: "%s" @ %ss)',
         "ON" if saved.get("merge_normal_and_typo", True) else "OFF",
+        "ON" if saved.get("auto_predict_category", True) else "OFF",
         "ON" if saved["batch_same_marketplace"] else "OFF",
         saved["aspect_poll_every_n_cycles"],
         saved["schedule_timezone"],
@@ -1220,6 +1231,7 @@ async def api_status() -> dict[str, Any]:
         "poll_interval_seconds": int(active["interval_seconds"]),
         "active_profile_name": active["profile_name"],
         "merge_normal_and_typo": bool(settings.get("merge_normal_and_typo", True)),
+        "auto_predict_category": bool(settings.get("auto_predict_category", True)),
         "batch_same_marketplace": bool(settings["batch_same_marketplace"]),
         "aspect_poll_every_n_cycles": int(settings["aspect_poll_every_n_cycles"]),
         "quota_check_interval_seconds": QUOTA_CHECK_INTERVAL_SECONDS,

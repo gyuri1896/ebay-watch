@@ -389,11 +389,13 @@ export class LiveEbayBrowseClient {
       includeKeyword?: boolean;
       includeAspect?: boolean;
       mergeNormalAndTypo?: boolean;
+      autoPredictCategory?: boolean;
     } = {}
   ): Promise<PreviewResponse> {
     const includeKeyword = options.includeKeyword !== false;
     const includeAspect = options.includeAspect !== false;
     const mergeNormalAndTypo = options.mergeNormalAndTypo !== false;
+    const autoPredictCategory = options.autoPredictCategory !== false;
     const marketplaceId = watch.marketplace_id || 'EBAY_GB';
     const query = (watch.query || '').trim();
     const categoryIds = (watch.category_ids || '')
@@ -428,9 +430,9 @@ export class LiveEbayBrowseClient {
       Math.max(requestedLimit, requestedLimit * (useMergedCall ? 4 : 3))
     );
 
-    // Resolve cached dominant category whenever an OR-query (merged or typo-only) runs without explicit category_ids
+    // Resolve cached dominant category whenever enabled and an OR-query runs without explicit category_ids
     let inferredCategoryId = '';
-    if (!categoryIds && includeKeyword && generatedTypoQuery && query) {
+    if (autoPredictCategory && !categoryIds && includeKeyword && generatedTypoQuery && query) {
       inferredCategoryId = await this.resolveDominantCategoryId(marketplaceId, query);
     }
     const effectiveCategoryIdsForOr = categoryIds || inferredCategoryId;

@@ -54,7 +54,7 @@ export function StatusBar({
       aria-label="Poller status metrics"
       className="border-b border-slate-800 bg-[#111827]"
     >
-      <div className="max-w-[1400px] mx-auto px-4 sm:px-6 py-3 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-x-6 gap-y-3 text-xs">
+      <div className="max-w-[87.5rem] mx-auto px-4 sm:px-6 py-3 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-x-6 gap-y-3 text-xs">
         <div className="flex flex-col gap-0.5 min-w-0">
           <span className="text-slate-400">Poller Health</span>
           <div className="flex items-center gap-2 font-semibold min-w-0">
@@ -72,7 +72,7 @@ export function StatusBar({
           {status?.active_profile_name && (
             <span
               data-testid="status-active-profile"
-              className="text-[10px] font-mono text-slate-500 truncate"
+              className="text-[0.625rem] font-mono text-slate-500 truncate"
               title={`Active schedule profile: ${status.active_profile_name}`}
             >
               {status.active_profile_name}
@@ -134,7 +134,7 @@ export function StatusBar({
           </div>
           <div
             data-testid="status-api-quota-meta"
-            className="flex items-center justify-between gap-2 text-[10px] text-slate-500 font-mono tabular-nums"
+            className="flex items-center justify-between gap-2 text-[0.625rem] text-slate-500 font-mono tabular-nums"
           >
             {quotaSource === 'ebay_api' ? (
               <>
@@ -155,9 +155,12 @@ export function StatusBar({
           </div>
         </div>
 
-        <div className="flex flex-col gap-0.5">
+        <div
+          data-testid="status-est-daily-col"
+          className="flex flex-col gap-0.5 lg:items-end lg:text-right"
+        >
           <span className="text-slate-400">Est. Daily API Calls</span>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 lg:justify-end">
             <span
               data-testid="status-est-daily"
               className={`font-mono tabular-nums font-semibold ${
@@ -167,13 +170,13 @@ export function StatusBar({
               {estimatedDailyCalls.toLocaleString()} / day
             </span>
             {overQuota && (
-              <span className="text-[11px] font-medium text-amber-400">
+              <span className="text-[0.6875rem] font-medium text-amber-400">
                 Over cap
               </span>
             )}
           </div>
           {status?.batch_same_marketplace && (
-            <span className="text-[10px] font-mono text-sky-400/90">
+            <span className="text-[0.625rem] font-mono text-sky-400/90">
               Region batching ON
             </span>
           )}
@@ -185,7 +188,7 @@ export function StatusBar({
           role="status"
           className="border-t border-amber-500/20 bg-amber-500/10 px-4 sm:px-6 py-2 text-xs text-amber-200"
         >
-          <div className="max-w-[1400px] mx-auto flex flex-wrap items-center justify-between gap-2">
+          <div className="max-w-[87.5rem] mx-auto flex flex-wrap items-center justify-between gap-2">
             <span>
               Live eBay API credentials not detected on server. Add{' '}
               <code className="font-mono text-amber-100">EBAY_CLIENT_ID</code> and{' '}

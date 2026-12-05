@@ -22,11 +22,16 @@
       },
     };
   </script>
+  <style>
+    html {
+      font-size: 110%;
+    }
+  </style>
 </head>
 <body class="bg-[#0B0F17] text-slate-100 font-sans antialiased min-h-screen">
   <!-- Top Header -->
   <header class="border-b border-slate-800 bg-[#0E131F]">
-    <div class="max-w-[1400px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-6">
+    <div class="max-w-[87.5rem] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-6">
       <a href="/" aria-label="eBay Watch" class="inline-flex items-center gap-2.5 whitespace-nowrap shrink-0 select-none">
         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" class="w-11 h-11 shrink-0" aria-hidden="true">
           <defs>
@@ -80,9 +85,9 @@
           <circle cx="42.15" cy="21.85" r="4.0" fill="url(#ew-static-blip-core)" />
         </svg>
         <span class="relative flex flex-col leading-[0.9] tracking-[-0.02em] font-extrabold pr-1.5">
-          <span class="text-[17px] bg-gradient-to-b from-[#45F3FF] via-[#27C2FA] to-[#3B7BF6] bg-clip-text text-transparent">eBay</span>
-          <span class="text-[17px] bg-gradient-to-b from-white via-[#F0FAFF] to-[#CBEFFF] bg-clip-text text-transparent">Watch</span>
-          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" class="pointer-events-none absolute -right-0.5 bottom-[5px] w-3.5 h-3.5" aria-hidden="true">
+          <span class="text-[1.0625rem] bg-gradient-to-b from-[#45F3FF] via-[#27C2FA] to-[#3B7BF6] bg-clip-text text-transparent">eBay</span>
+          <span class="text-[1.0625rem] bg-gradient-to-b from-white via-[#F0FAFF] to-[#CBEFFF] bg-clip-text text-transparent">Watch</span>
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" class="pointer-events-none absolute -right-0.5 bottom-[0.3125rem] w-3.5 h-3.5" aria-hidden="true">
             <defs>
               <radialGradient id="ew-static-glint" cx="50%" cy="50%" r="50%">
                 <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95" />
@@ -105,7 +110,7 @@
 
   <!-- Top Status Bar -->
   <section aria-label="Poller status metrics" class="border-b border-slate-800 bg-[#111827]">
-    <div class="max-w-[1400px] mx-auto px-4 sm:px-6 py-3 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4 text-xs">
+    <div class="max-w-[87.5rem] mx-auto px-4 sm:px-6 py-3 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-x-6 gap-y-3 text-xs">
       <div class="flex flex-col gap-0.5 min-w-0">
         <span class="text-slate-400">Poller Health</span>
         <div class="flex items-center gap-2 font-semibold min-w-0">
@@ -113,7 +118,7 @@
           <span aria-hidden="true" class="text-slate-600 shrink-0">·</span>
           <span id="statusPollInterval" class="font-mono tabular-nums text-slate-300 font-normal shrink-0">every 60s</span>
         </div>
-        <span id="statusActiveProfile" class="text-[10px] font-mono text-slate-500 truncate"></span>
+        <span id="statusActiveProfile" class="text-[0.625rem] font-mono text-slate-500 truncate"></span>
       </div>
       <div class="flex flex-col gap-0.5">
         <span class="text-slate-400">Active Watches</span>
@@ -141,14 +146,14 @@
         <div class="h-1 w-full bg-slate-800 rounded-full overflow-hidden">
           <div id="statusApiCallsBar" class="h-full bg-sky-500 transition-all duration-200" style="width: 0%"></div>
         </div>
-        <div id="statusApiQuotaMeta" class="flex items-center justify-between gap-2 text-[10px] text-slate-500 font-mono tabular-nums">
+        <div id="statusApiQuotaMeta" class="flex items-center justify-between gap-2 text-[0.625rem] text-slate-500 font-mono tabular-nums">
           <span class="truncate">Awaiting eBay quota sync</span>
         </div>
       </div>
-      <div class="flex flex-col gap-0.5">
+      <div class="flex flex-col gap-0.5 lg:items-end lg:text-right">
         <span class="text-slate-400">Est. Daily API Calls</span>
         <span id="statusEstDaily" class="font-mono tabular-nums font-semibold text-slate-100">0 / day</span>
-        <span id="statusBatchMeta" class="hidden text-[10px] font-mono text-sky-400/90">Region batching ON</span>
+        <span id="statusBatchMeta" class="hidden text-[0.625rem] font-mono text-sky-400/90">Region batching ON</span>
       </div>
     </div>
   </section>
@@ -157,7 +162,7 @@
   <div id="toastContainer" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm"></div>
 
   <!-- Main Workspace -->
-  <main class="max-w-[1400px] mx-auto px-4 sm:px-6 py-6">
+  <main class="max-w-[87.5rem] mx-auto px-4 sm:px-6 py-6">
     <div id="monitorView" class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
     <!-- Left Column: Watch Builder & Live Preview -->
     <div class="lg:col-span-7 flex flex-col gap-6">
@@ -491,8 +496,9 @@
             </div>
           </div>
           <div class="p-3.5 rounded-lg bg-[#0B0F17] border border-slate-800 text-xs text-slate-300 space-y-0.5">
-            <span class="text-[11px] text-slate-400 block mb-1">Active API Optimizations</span>
+            <span class="text-[0.6875rem] text-slate-400 block mb-1">Active API Optimizations</span>
             <div id="settingsOpt1Summary"><span class="text-emerald-400 font-medium">Option 1:</span> Normal + Typo/Alias merged (1 call)</div>
+            <div id="settingsAutoCatSummary"><span class="text-cyan-400 font-medium">Auto-Category:</span> Dominant category ON (24h cache)</div>
             <div id="settingsOpt2Summary"><span class="text-slate-400 font-medium">Option 2:</span> Marketplace batching OFF</div>
             <div id="settingsOpt3Summary"><span class="text-amber-300 font-medium">Option 3:</span> Aspect sub-query every 3 cycles</div>
           </div>
@@ -514,6 +520,16 @@
                 <span class="text-xs text-slate-400 block mt-0.5 leading-relaxed">Combines primary query, auto-typos, and aliases into 1 single Browse API OR-query (<code class="font-mono text-slate-300">limit=100</code>) and tags Normal vs Typo/Alias locally (50% fewer calls). Uncheck to run plain native Normal search and Typo/Alias as 2 separate calls.</span>
               </div>
               <input id="settingMergeNormalTypo" type="checkbox" checked class="mt-1 w-4 h-4 rounded border-slate-600 bg-[#0B0F17] accent-emerald-500 shrink-0" />
+            </label>
+          </div>
+
+          <div class="p-4 rounded-lg bg-[#0B0F17] border border-slate-800 space-y-2">
+            <label for="settingAutoPredictCategory" class="flex items-start justify-between gap-3 cursor-pointer">
+              <div>
+                <span class="text-sm font-medium text-white block">Auto-Predict Dominant Category ID (Optional)</span>
+                <span class="text-xs text-slate-400 block mt-0.5 leading-relaxed">When a watch has no manual Category IDs and uses OR-queries, automatically detects eBay's dominant category (e.g. Graphics Cards <code class="font-mono text-slate-300">27386</code>, cached 24h) so unrelated categories like laptops don't leak in. Uncheck to search across all categories and catch cross-category or miscategorized bargains.</span>
+              </div>
+              <input id="settingAutoPredictCategory" type="checkbox" checked class="mt-1 w-4 h-4 rounded border-slate-600 bg-[#0B0F17] accent-cyan-500 shrink-0" />
             </label>
           </div>
 
@@ -615,7 +631,7 @@
           <h2 class="text-lg font-semibold text-white">03. Hidden Gem &amp; Typo Hunter Engine</h2>
           <p><strong class="text-white">Anchored Auto-Typos:</strong> Generates joined/hyphenated variants (<code class="font-mono text-amber-200">RTX5090</code>, <code class="font-mono text-amber-200">RTX-5090</code>), character swaps (<code class="font-mono text-amber-200">"TRX 5090"</code>, <code class="font-mono text-amber-200">"RXT 5090"</code>), and <code class="font-mono">0/O</code> swaps anchored to the full phrase—never bare noise tokens.</p>
           <p><strong class="text-white">Local Title Relevance Guard:</strong> Drops fuzzy eBay results that don't actually match your query, typo variants, or custom aliases/MPNs.</p>
-          <p><strong class="text-white">Auto-Predicted Dominant Category ID (24h Cache):</strong> Plain eBay searches auto-narrow to the dominant category (e.g. Graphics Cards <code class="font-mono text-sky-300">27386</code>), whereas OR-queries <code class="font-mono">(term1,term2,...)</code> disable eBay's automatic category narrowing. When Category IDs is blank, the app runs 1 cached <code class="font-mono">limit=1</code> refinement lookup per 24 hours to lock eBay's dominant category automatically so laptops and other categories don't leak in.</p>
+          <p><strong class="text-white">Auto-Predicted Dominant Category ID (Optional, 24h Cache):</strong> Plain eBay searches auto-narrow to the dominant category (e.g. Graphics Cards <code class="font-mono text-sky-300">27386</code>), whereas OR-queries <code class="font-mono">(term1,term2,...)</code> disable eBay's automatic category narrowing. When Category IDs is blank and <em>Auto-Predict Dominant Category ID</em> is enabled in Settings (default ON), the app runs 1 cached <code class="font-mono">limit=1</code> refinement lookup per 24 hours to lock eBay's dominant category automatically so laptops and other categories don't leak in. Uncheck it in Settings to allow cross-category results (e.g. bundles, laptops, or miscategorized bargains) whenever Category IDs is blank.</p>
           <p><strong class="text-white">Keyword-less Aspect Search:</strong> Pair Category IDs with an Aspect Filter (e.g. <code class="font-mono text-emerald-300">Chipset Manufacturer:{NVIDIA}</code>) to catch listings missing model keywords in the title.</p>
         </div>
 
@@ -623,6 +639,7 @@
           <h2 class="text-lg font-semibold text-white">04. API Quota Optimizers (Settings Tab)</h2>
           <ul class="list-disc pl-5 space-y-2">
             <li><strong class="text-white">Option 1 — Merge Normal + Typo/Alias Query (Optional, Default ON):</strong> Combines primary query + typos + aliases into 1 single OR-query (<code class="font-mono">limit=100</code>, 50% fewer calls) and tags Normal vs Typo/Alias locally. Uncheck to run plain native Normal search and Typo/Alias as 2 separate calls.</li>
+            <li><strong class="text-white">Auto-Predict Dominant Category ID (Optional, Default ON):</strong> When a watch leaves Category IDs blank and uses OR-queries, caches eBay's dominant category for 24 hours to block unrelated categories (e.g. laptops during a GPU search). Uncheck in Settings to search all categories freely and surface cross-category listings.</li>
             <li><strong class="text-white">Option 2 — Bundle Watches by eBay Region (Optional, Default OFF):</strong> Merges multiple seeded keyword watches in the same marketplace into 1 single-page <code class="font-mono">limit=200</code> call (zero pagination) using widest safe price/condition/category unions, then strictly filters each watch's exact rules locally. First-run seeding stays 1-by-1.</li>
             <li><strong class="text-white">Option 3 — Aspect Sub-Query Frequency (Default 3×):</strong> Runs keyword-less aspect searches every Nth cycle (1×–10×) to cut aspect API usage by up to 90% while keeping keyword polls instant.</li>
           </ul>
@@ -1223,6 +1240,7 @@
 
     state.settings = {
       merge_normal_and_typo: true,
+      auto_predict_category: true,
       batch_same_marketplace: false,
       aspect_poll_every_n_cycles: 3,
       schedule_timezone: 'UTC',
@@ -1338,6 +1356,10 @@
       $('settingsOpt1Summary').innerHTML = mergeOn
         ? '<span class="text-emerald-400 font-medium">Option 1:</span> Normal + Typo/Alias merged (1 call)'
         : '<span class="text-slate-400 font-medium">Option 1:</span> Normal + Typo/Alias split (2 calls)';
+      const autoCatOn = s.auto_predict_category !== false;
+      $('settingsAutoCatSummary').innerHTML = autoCatOn
+        ? '<span class="text-cyan-400 font-medium">Auto-Category:</span> Dominant category ON (24h cache)'
+        : '<span class="text-slate-400 font-medium">Auto-Category:</span> Cross-category results allowed (OFF)';
       $('settingsOpt2Summary').innerHTML = s.batch_same_marketplace
         ? '<span class="text-sky-400 font-medium">Option 2:</span> Marketplace batching ON'
         : '<span class="text-slate-400 font-medium">Option 2:</span> Marketplace batching OFF';
@@ -1356,6 +1378,7 @@
     function renderSettingsView() {
       const s = state.settings;
       $('settingMergeNormalTypo').checked = s.merge_normal_and_typo !== false;
+      $('settingAutoPredictCategory').checked = s.auto_predict_category !== false;
       $('settingBatchMarketplace').checked = Boolean(s.batch_same_marketplace);
       $('settingAspectCycles').value = String(s.aspect_poll_every_n_cycles || 3);
 
@@ -1424,6 +1447,10 @@
 
     $('settingMergeNormalTypo').addEventListener('change', (e) => {
       state.settings.merge_normal_and_typo = e.target.checked;
+      updateSettingsSummaryAndTimeline();
+    });
+    $('settingAutoPredictCategory').addEventListener('change', (e) => {
+      state.settings.auto_predict_category = e.target.checked;
       updateSettingsSummaryAndTimeline();
     });
     $('settingBatchMarketplace').addEventListener('change', (e) => {
@@ -1502,6 +1529,7 @@
       try {
         const payload = {
           merge_normal_and_typo: state.settings.merge_normal_and_typo !== false,
+          auto_predict_category: state.settings.auto_predict_category !== false,
           batch_same_marketplace: Boolean(state.settings.batch_same_marketplace),
           aspect_poll_every_n_cycles: Number(state.settings.aspect_poll_every_n_cycles) || 3,
           schedule_timezone: state.settings.schedule_timezone || 'UTC',

@@ -8,6 +8,7 @@
 
 @layer base {
   html {
+    font-size: 110%;
     font-family: var(--font-sans);
     background-color: #0B0F17;
     color: #F1F5F9;

@@ -109,6 +109,7 @@ export interface PollScheduleProfile {
 
 export interface AppSettings {
   merge_normal_and_typo: boolean;
+  auto_predict_category: boolean;
   batch_same_marketplace: boolean;
   aspect_poll_every_n_cycles: number;
   schedule_timezone: string;
@@ -120,6 +121,7 @@ export interface AppSettings {
 
 export interface AppSettingsInput {
   merge_normal_and_typo: boolean;
+  auto_predict_category?: boolean;
   batch_same_marketplace: boolean;
   aspect_poll_every_n_cycles: number;
   schedule_timezone: string;
@@ -158,6 +160,7 @@ export interface ServerStatus {
   poll_interval_seconds: number;
   active_profile_name?: string;
   merge_normal_and_typo?: boolean;
+  auto_predict_category?: boolean;
   batch_same_marketplace?: boolean;
   aspect_poll_every_n_cycles?: number;
   quota_check_interval_seconds: number;

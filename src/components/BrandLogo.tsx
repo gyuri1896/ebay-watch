@@ -79,17 +79,17 @@ export function BrandLogo() {
       </svg>
 
       <span className="relative flex flex-col leading-[0.9] tracking-[-0.02em] font-extrabold pr-1.5">
-        <span className="text-[16px] sm:text-[17px] bg-gradient-to-b from-[#45F3FF] via-[#27C2FA] to-[#3B7BF6] bg-clip-text text-transparent">
+        <span className="text-[1rem] sm:text-[1.0625rem] bg-gradient-to-b from-[#45F3FF] via-[#27C2FA] to-[#3B7BF6] bg-clip-text text-transparent">
           eBay
         </span>
-        <span className="text-[16px] sm:text-[17px] bg-gradient-to-b from-white via-[#F0FAFF] to-[#CBEFFF] bg-clip-text text-transparent">
+        <span className="text-[1rem] sm:text-[1.0625rem] bg-gradient-to-b from-white via-[#F0FAFF] to-[#CBEFFF] bg-clip-text text-transparent">
           Watch
         </span>
         <svg
           xmlns="http://www.w3.org/2000/svg"
           viewBox="0 0 24 24"
           fill="none"
-          className="pointer-events-none absolute -right-0.5 bottom-[5px] w-3.5 h-3.5"
+          className="pointer-events-none absolute -right-0.5 bottom-[0.3125rem] w-3.5 h-3.5"
           aria-hidden="true"
         >
           <defs>

@@ -283,6 +283,8 @@ function parseWatchPayload(body: Record<string, unknown>, requireSaveFields: boo
 function parseSettingsPayload(body: Record<string, unknown>): AppSettingsInput {
   const mergeNormalAndTypo =
     body.merge_normal_and_typo === undefined ? true : Boolean(body.merge_normal_and_typo);
+  const autoPredictCategory =
+    body.auto_predict_category === undefined ? true : Boolean(body.auto_predict_category);
   const batchSameMarketplace = Boolean(body.batch_same_marketplace);
   const rawAspect = Number(body.aspect_poll_every_n_cycles ?? 3);
   if (!Number.isFinite(rawAspect) || rawAspect < 1 || rawAspect > 20) {
@@ -339,6 +341,7 @@ function parseSettingsPayload(body: Record<string, unknown>): AppSettingsInput {
 
   return {
     merge_normal_and_typo: mergeNormalAndTypo,
+    auto_predict_category: autoPredictCategory,
     batch_same_marketplace: batchSameMarketplace,
     aspect_poll_every_n_cycles: aspectPollEveryNCycles,
     schedule_timezone: scheduleTimezone,
@@ -501,7 +504,8 @@ async function pollSingleWatch(
   watch: WatchConfig,
   cycleNumber: number,
   includeAspect = true,
-  mergeNormalAndTypo = true
+  mergeNormalAndTypo = true,
+  autoPredictCategory = true
 ): Promise<SingleWatchPollMetrics> {
   const startedAt = Date.now();
   const pollLimit = !watch.seeded ? 50 : 20;
@@ -510,6 +514,7 @@ async function pollSingleWatch(
     includeKeyword: true,
     includeAspect: effectiveIncludeAspect,
     mergeNormalAndTypo,
+    autoPredictCategory,
   });
   const durationMs = Date.now() - startedAt;
   return processWatchItems({
@@ -665,7 +670,8 @@ async function runPollCycle(): Promise<number> {
         watch,
         cycleNumber,
         includeAspect,
-        settings.merge_normal_and_typo
+        settings.merge_normal_and_typo,
+        settings.auto_predict_category
       );
       totalMatched += metrics.matched;
       totalExcluded += metrics.excluded;
@@ -699,13 +705,15 @@ async function runPollCycle(): Promise<number> {
     const seededKeywordRaw = seeded.filter((w) =>
       Boolean(buildMergedKeywordQuery(w.query, w.enable_typo_search, w.aliases))
     );
-    const seededKeyword = await Promise.all(
-      seededKeywordRaw.map(async (w) => {
-        if (w.category_ids.trim() || !w.query.trim()) return w;
-        const inferredCat = await ebayClient.resolveDominantCategoryId(w.marketplace_id, w.query);
-        return inferredCat ? { ...w, category_ids: inferredCat } : w;
-      })
-    );
+    const seededKeyword = settings.auto_predict_category
+      ? await Promise.all(
+          seededKeywordRaw.map(async (w) => {
+            if (w.category_ids.trim() || !w.query.trim()) return w;
+            const inferredCat = await ebayClient.resolveDominantCategoryId(w.marketplace_id, w.query);
+            return inferredCat ? { ...w, category_ids: inferredCat } : w;
+          })
+        )
+      : seededKeywordRaw;
     const seededAspectOnly = seeded.filter(
       (w) => !buildMergedKeywordQuery(w.query, w.enable_typo_search, w.aliases)
     );
@@ -991,6 +999,7 @@ async function startServer(): Promise<void> {
       const settings = db.getSettings();
       const result = await ebayClient.searchWatch(params, 10, {
         mergeNormalAndTypo: settings.merge_normal_and_typo,
+        autoPredictCategory: settings.auto_predict_category,
       });
       const elapsedMs = Date.now() - startedAt;
       const strat = result.strategies_executed.join('+') || 'Normal';
@@ -1088,7 +1097,7 @@ async function startServer(): Promise<void> {
       recordLog(
         'INFO',
         'settings',
-        `Settings saved: merge_normal_typo=${saved.merge_normal_and_typo ? 'ON' : 'OFF'}, batching=${saved.batch_same_marketplace ? 'ON' : 'OFF'}, aspect_every=${saved.aspect_poll_every_n_cycles}x, tz=${saved.schedule_timezone}, windows=${saved.profiles.length} (active: "${active.profileName}" @ ${active.intervalSeconds}s)`
+        `Settings saved: merge_normal_typo=${saved.merge_normal_and_typo ? 'ON' : 'OFF'}, auto_predict_cat=${saved.auto_predict_category ? 'ON' : 'OFF'}, batching=${saved.batch_same_marketplace ? 'ON' : 'OFF'}, aspect_every=${saved.aspect_poll_every_n_cycles}x, tz=${saved.schedule_timezone}, windows=${saved.profiles.length} (active: "${active.profileName}" @ ${active.intervalSeconds}s)`
       );
       reschedulePollLoop(400);
       res.json({
@@ -1121,6 +1130,7 @@ async function startServer(): Promise<void> {
       poll_interval_seconds: active.intervalSeconds,
       active_profile_name: active.profileName,
       merge_normal_and_typo: settings.merge_normal_and_typo,
+      auto_predict_category: settings.auto_predict_category,
       batch_same_marketplace: settings.batch_same_marketplace,
       aspect_poll_every_n_cycles: settings.aspect_poll_every_n_cycles,
       quota_check_interval_seconds: QUOTA_CHECK_INTERVAL_SECONDS,

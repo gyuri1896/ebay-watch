@@ -409,7 +409,7 @@ export default function App() {
     <div className="min-h-screen bg-[#0B0F17] text-slate-100 flex flex-col">
       {/* Top Bar */}
       <header className="border-b border-slate-800 bg-[#0E131F]">
-        <div className="max-w-[1400px] mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-4 sm:gap-8">
+        <div className="max-w-[87.5rem] mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-4 sm:gap-8">
           <a
             href="#monitor"
             aria-label="eBay Watch"
@@ -499,7 +499,7 @@ export default function App() {
       />
 
       {/* Main Content */}
-      <main className="flex-1 max-w-[1400px] w-full mx-auto px-4 sm:px-6 py-6">
+      <main className="flex-1 max-w-[87.5rem] w-full mx-auto px-4 sm:px-6 py-6">
         {activeTab === 'monitor' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             <div className="lg:col-span-7 flex flex-col gap-6">

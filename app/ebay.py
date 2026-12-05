@@ -1220,6 +1220,7 @@ class EbayBrowseClient:
         include_keyword: bool = True,
         include_aspect: bool = True,
         merge_normal_and_typo: bool = True,
+        auto_predict_category: bool = True,
     ) -> dict[str, Any]:
         """Run Normal, Typo/Alias (merged or split per Option 1), and optional Aspect search."""
         marketplace_id = watch.get("marketplace_id") or "EBAY_GB"
@@ -1252,7 +1253,7 @@ class EbayBrowseClient:
             c.strip() for c in category_ids.split(",") if c.strip().isdigit()
         )
         inferred_cat = ""
-        if not cleaned_cats and include_keyword and generated_typo_query and query:
+        if auto_predict_category and not cleaned_cats and include_keyword and generated_typo_query and query:
             inferred_cat = await self.resolve_dominant_category_id(marketplace_id, query)
         effective_cats_for_or = cleaned_cats or inferred_cat
 
