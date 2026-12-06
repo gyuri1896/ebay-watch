@@ -7,13 +7,17 @@ import {
   buildMergedKeywordQuery,
   buildTypoAliasQuery,
   classifyAndFilterKeywordItems,
+  classifyAndFilterKeywordItemsWithReasons,
   computeScheduledPollsPerDay,
   countWatchSubqueries,
   deduplicateListings,
+  diagnoseItemAgainstWatch,
   estimateDailyApiCalls,
   extractDominantCategoryId,
+  extractLegacyItemId,
   filterItemsByTitleRelevance,
   filterItemsForWatchLocally,
+  filterItemsForWatchLocallyWithReasons,
   formatAspectFilter,
   formatListingDate,
   formatPollCycleLog,
@@ -23,6 +27,7 @@ import {
   resolveScheduleAtMinute,
   safeExternalUrl,
   validateWatchDraft,
+  type InspectedListingItem,
   type PollScheduleProfile,
   type PreviewItem,
   type WatchConfig,
@@ -773,3 +778,218 @@ test('extractDominantCategoryId resolves eBay dominant leaf category from refine
   );
   assert.deepEqual(norm.categoryIds, ['27386', '175673']);
 });
+
+test('extractLegacyItemId parses numeric IDs, RESTful v1 IDs, and eBay listing URLs', () => {
+  assert.equal(extractLegacyItemId('820436520873'), '820436520873');
+  assert.equal(extractLegacyItemId('v1|820436520873|0'), '820436520873');
+  assert.equal(
+    extractLegacyItemId('https://www.ebay.co.uk/itm/820436520873?_skw=RTX3090&epid=12345'),
+    '820436520873'
+  );
+  assert.equal(
+    extractLegacyItemId('https://www.ebay.co.uk/itm/ASUS-TUF-RTX-3090-24GB/820436520873?hash=item1'),
+    '820436520873'
+  );
+  assert.equal(extractLegacyItemId('not-an-item'), '');
+});
+
+test('diagnoseItemAgainstWatch explains UK Buyer Protection max-price misses, exclusions, seen state, and clean matches', () => {
+  const watch: WatchConfig = {
+    id: 7,
+    name: 'RTX 3090 Watch',
+    query: 'RTX 3090',
+    marketplace_id: 'EBAY_GB',
+    category_ids: '',
+    min_price: 200,
+    max_price: 450,
+    buying_options: 'FIXED_PRICE',
+    condition_ids: '3000',
+    enable_typo_search: true,
+    aliases: '3090 24gb',
+    aspect_filter: '',
+    exclude_keywords: 'faulty, box only',
+    ntfy_topic: 'gpu-alerts',
+    enabled: true,
+    seeded: true,
+    created_at: '2026-12-01T00:00:00Z',
+  };
+
+  // 1. Price exceeds max_price on EBAY_GB -> excluded with Buyer Protection fee hint
+  const overMaxItem: InspectedListingItem = {
+    itemId: 'v1|820436520873|0',
+    legacyItemId: '820436520873',
+    title: 'NVIDIA GeForce RTX 3090 24GB Graphics Card',
+    price: 466.5,
+    currency: 'GBP',
+    symbol: '£',
+    condition: 'Used',
+    conditionId: '3000',
+    buyingOptions: ['FIXED_PRICE'],
+    itemWebUrl: 'https://www.ebay.co.uk/itm/820436520873',
+    thumbnail: '',
+    itemCreationDate: '2026-12-06T08:00:00Z',
+    match_source: 'Normal',
+    categoryIds: ['27386'],
+  };
+  const priceDiag = diagnoseItemAgainstWatch(overMaxItem, watch, {
+    autoPredictCategory: true,
+    inferredCategoryId: '27386',
+  });
+  assert.equal(priceDiag.verdict, 'excluded');
+  const priceCheck = priceDiag.checks.find((c) => c.rule === 'Price Range');
+  assert.equal(priceCheck?.status, 'fail');
+  assert.match(priceCheck?.detail ?? '', /Buyer Protection/i);
+
+  // 2. Clean match within price range -> would_alert
+  const goodItem: InspectedListingItem = { ...overMaxItem, price: 440 };
+  const okDiag = diagnoseItemAgainstWatch(goodItem, watch, {
+    autoPredictCategory: true,
+    inferredCategoryId: '27386',
+  });
+  assert.equal(okDiag.verdict, 'would_alert');
+
+  // 3. Auto-Predicted category mismatch blocks when enabled, passes when disabled
+  const laptopItem: InspectedListingItem = { ...goodItem, categoryIds: ['177'] };
+  const catBlocked = diagnoseItemAgainstWatch(laptopItem, watch, {
+    autoPredictCategory: true,
+    inferredCategoryId: '27386',
+  });
+  assert.equal(catBlocked.verdict, 'excluded');
+  const catUnblocked = diagnoseItemAgainstWatch(laptopItem, watch, {
+    autoPredictCategory: false,
+    inferredCategoryId: '27386',
+  });
+  assert.equal(catUnblocked.verdict, 'would_alert');
+
+  // 4. Exclude keyword + buying option + condition mismatch
+  const faultyAuction: InspectedListingItem = {
+    ...goodItem,
+    title: 'Faulty RTX 3090 24GB',
+    buyingOptions: ['AUCTION'],
+    conditionId: '7000',
+  };
+  const faultyDiag = diagnoseItemAgainstWatch(faultyAuction, watch);
+  assert.equal(faultyDiag.verdict, 'excluded');
+  assert.equal(faultyDiag.checks.find((c) => c.rule === 'Exclude Keywords')?.status, 'fail');
+  assert.equal(faultyDiag.checks.find((c) => c.rule === 'Buying Options')?.status, 'fail');
+  assert.equal(faultyDiag.checks.find((c) => c.rule === 'Condition IDs')?.status, 'fail');
+
+  // 5. Already seen in SQLite
+  const seenDiag = diagnoseItemAgainstWatch(goodItem, watch, {
+    seenAt: '2026-12-06T09:00:00Z',
+  });
+  assert.equal(seenDiag.verdict, 'already_seen');
+
+  // 6. Paused watch
+  const pausedDiag = diagnoseItemAgainstWatch(goodItem, { ...watch, enabled: false });
+  assert.equal(pausedDiag.verdict, 'paused');
+});
+
+test('reason-tracking keyword & batch filters report accurate exclusion reasons and WatchDatabase finds seen items by legacy or RESTful ID', () => {
+  const watch: WatchConfig = {
+    id: 1,
+    name: 'RTX 3090 Watch',
+    query: 'RTX 3090',
+    marketplace_id: 'EBAY_GB',
+    category_ids: '27386',
+    min_price: 200,
+    max_price: 500,
+    buying_options: 'FIXED_PRICE',
+    condition_ids: '3000',
+    enable_typo_search: true,
+    aliases: '',
+    aspect_filter: '',
+    exclude_keywords: 'faulty',
+    ntfy_topic: 'gpu',
+    enabled: true,
+    seeded: true,
+    created_at: '2026-12-01T00:00:00Z',
+  };
+
+  const items: PreviewItem[] = [
+    {
+      itemId: 'v1|100000000001|0',
+      title: 'RTX 3090 24GB Founders Edition',
+      price: 450,
+      currency: 'GBP',
+      symbol: '£',
+      condition: 'Used',
+      conditionId: '3000',
+      buyingOptions: ['FIXED_PRICE'],
+      itemWebUrl: 'https://www.ebay.co.uk/itm/100000000001',
+      thumbnail: '',
+      itemCreationDate: '2026-12-06T08:00:00Z',
+      match_source: 'Normal',
+      categoryIds: ['27386'],
+    },
+    {
+      itemId: 'v1|100000000002|0',
+      title: 'Dacia Sandero Gearbox 3090',
+      price: 250,
+      currency: 'GBP',
+      symbol: '£',
+      condition: 'Used',
+      conditionId: '3000',
+      buyingOptions: ['FIXED_PRICE'],
+      itemWebUrl: 'https://www.ebay.co.uk/itm/100000000002',
+      thumbnail: '',
+      itemCreationDate: '2026-12-06T08:00:00Z',
+      match_source: 'Normal',
+      categoryIds: ['27386'],
+    },
+    {
+      itemId: 'v1|100000000003|0',
+      title: 'Faulty RTX 3090 24GB',
+      price: 300,
+      currency: 'GBP',
+      symbol: '£',
+      condition: 'Used',
+      conditionId: '3000',
+      buyingOptions: ['FIXED_PRICE'],
+      itemWebUrl: 'https://www.ebay.co.uk/itm/100000000003',
+      thumbnail: '',
+      itemCreationDate: '2026-12-06T08:00:00Z',
+      match_source: 'Normal',
+      categoryIds: ['27386'],
+    },
+  ];
+
+  const classified = classifyAndFilterKeywordItemsWithReasons(items, watch.query, true, '');
+  assert.equal(classified.kept.length, 2);
+  assert.equal(classified.excludedItems.length, 1);
+  assert.equal(classified.excludedItems[0].item.itemId, 'v1|100000000002|0');
+  assert.match(classified.excludedItems[0].reason, /Title did not match/i);
+
+  const localRes = filterItemsForWatchLocallyWithReasons(items, watch);
+  assert.equal(localRes.kept.length, 1);
+  assert.equal(localRes.kept[0].itemId, 'v1|100000000001|0');
+  // Batch mode only records exclusions for items whose title matched this watch (ignores unrelated watches in the batch)
+  assert.equal(localRes.excludedItems.length, 1);
+  assert.equal(localRes.excludedItems[0].item.itemId, 'v1|100000000003|0');
+  assert.match(localRes.excludedItems[0].reason, /faulty/i);
+
+  // WatchDatabase.findSeenItem & getSeenItemMap match both RESTful and legacy IDs
+  const db = new WatchDatabase(':memory:');
+  const created = db.createWatch({
+    name: watch.name,
+    query: watch.query,
+    marketplace_id: watch.marketplace_id,
+    category_ids: watch.category_ids,
+    min_price: watch.min_price,
+    max_price: watch.max_price,
+    buying_options: watch.buying_options,
+    condition_ids: watch.condition_ids,
+    enable_typo_search: watch.enable_typo_search,
+    aliases: watch.aliases,
+    aspect_filter: watch.aspect_filter,
+    exclude_keywords: watch.exclude_keywords,
+    ntfy_topic: watch.ntfy_topic,
+  });
+  db.recordSeenItems(created.id, ['v1|820436520873|0']);
+  const seenMap = db.getSeenItemMap(created.id);
+  assert.ok(seenMap.has('v1|820436520873|0'));
+  assert.ok(db.findSeenItem(created.id, 'v1|820436520873|0', '820436520873'));
+  assert.ok(db.findSeenItem(created.id, '', '820436520873'));
+  assert.equal(db.findSeenItem(created.id, '999999999999', '999999999999'), null);
+});
+

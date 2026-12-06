@@ -104,6 +104,7 @@
         <button id="navMonitorBtn" type="button" class="py-4 border-b-2 border-sky-500 text-white transition-colors whitespace-nowrap">Monitor</button>
         <button id="navSettingsBtn" type="button" class="py-4 border-b-2 border-transparent text-slate-400 hover:text-slate-100 transition-colors whitespace-nowrap">Settings</button>
         <button id="navManualBtn" type="button" class="py-4 border-b-2 border-transparent text-slate-400 hover:text-slate-100 transition-colors whitespace-nowrap">Manual</button>
+        <button id="navTroubleshootBtn" type="button" class="py-4 border-b-2 border-transparent text-slate-400 hover:text-slate-100 transition-colors whitespace-nowrap">Troubleshoot</button>
       </nav>
     </div>
   </header>
@@ -594,7 +595,8 @@
           <a href="#m-optimizers" class="px-3 py-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800/60">04. API Quota Optimizers</a>
           <a href="#m-schedules" class="px-3 py-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800/60">05. Polling Schedules</a>
           <a href="#m-engine" class="px-3 py-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800/60">06. Poller, Quota &amp; SQLite</a>
-          <a href="#m-env" class="px-3 py-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800/60">07. Environment Variables</a>
+          <a href="#m-troubleshoot" class="px-3 py-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800/60">07. Troubleshooting &amp; Audit</a>
+          <a href="#m-env" class="px-3 py-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800/60">08. Environment Variables</a>
         </nav>
       </aside>
 
@@ -660,8 +662,17 @@
           </ul>
         </div>
 
+        <div id="m-troubleshoot" class="p-6 sm:p-8 space-y-3 scroll-mt-6">
+          <h2 class="text-lg font-semibold text-white">07. Troubleshooting &amp; Item Evaluation Audit</h2>
+          <p class="text-slate-400">Open the <strong class="text-white">Troubleshoot</strong> tab whenever a live eBay listing did not trigger an alert or you want to verify why an item was excluded.</p>
+          <ul class="list-disc pl-5 space-y-1.5">
+            <li><strong class="text-white">Live Item ID / URL Inspector:</strong> Paste any eBay listing URL (e.g. <code class="font-mono">https://www.ebay.co.uk/itm/820436520873</code>), 12-digit legacy ID, or RESTful ID (<code class="font-mono">v1|820436520873|0</code>). The inspector queries eBay's Browse API directly and runs every filter rule (Watch Status, Title Match, Exclude Keywords, Price Range including UK Buyer Protection fee hints, Buying Options, Condition IDs, Category IDs, Auto-Predicted Category, and SQLite Seen Deduplication) against your watches.</li>
+            <li><strong class="text-white">Searchable Item Evaluation Audit Log:</strong> Keeps the last 500 per-item evaluation events in memory (zero SQLite disk bloat). Filter by item number, title keyword, specific watch, or outcome (<strong class="text-rose-300">Excluded</strong>, <strong class="text-emerald-300">Alerted</strong>, <strong class="text-slate-300">Seen</strong>, <strong class="text-sky-300">Seeded</strong>, <strong class="text-indigo-300">Preview</strong>, <strong class="text-amber-300">Alert Failed</strong>) and click <em>Inspect</em> on any row for a full breakdown.</li>
+          </ul>
+        </div>
+
         <div id="m-env" class="p-6 sm:p-8 space-y-3 scroll-mt-6">
-          <h2 class="text-lg font-semibold text-white">07. Environment Variables &amp; Docker Reference</h2>
+          <h2 class="text-lg font-semibold text-white">08. Environment Variables &amp; Docker Reference</h2>
           <div class="overflow-x-auto">
             <table class="w-full text-left border-collapse">
               <thead><tr class="border-b border-slate-800 text-slate-400"><th class="py-2 pr-4">Variable</th><th class="py-2 pr-4">Default</th><th class="py-2">Purpose</th></tr></thead>
@@ -675,6 +686,84 @@
               </tbody>
             </table>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Troubleshoot View -->
+    <section id="troubleshootView" class="hidden space-y-6">
+      <!-- 1. Live Item ID / URL Inspector -->
+      <div class="bg-[#111827] border border-slate-800 rounded-xl p-5 sm:p-6 space-y-4">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-3 border-b border-slate-800">
+          <div>
+            <h1 class="text-base font-semibold text-white tracking-tight">Live Item Inspector</h1>
+            <p class="text-xs text-slate-400 mt-0.5">Paste any eBay item number or listing URL to fetch it directly from eBay and see every filter check against your watches.</p>
+          </div>
+        </div>
+
+        <form id="inspectItemForm" class="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+          <div class="md:col-span-6">
+            <label for="inspectItemInput" class="block text-xs font-medium text-slate-300 mb-1.5">eBay Item Number or Listing URL</label>
+            <input id="inspectItemInput" type="text" required placeholder="e.g. 820436520873 or https://www.ebay.co.uk/itm/820436520873" class="w-full rounded-lg bg-[#0B0F17] border border-slate-700 px-3 py-2 text-xs font-mono text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none" />
+          </div>
+          <div class="md:col-span-4">
+            <label for="inspectWatchSelect" class="block text-xs font-medium text-slate-300 mb-1.5">Target Watch</label>
+            <select id="inspectWatchSelect" class="w-full rounded-lg bg-[#0B0F17] border border-slate-700 px-3 py-2 text-xs text-slate-100 focus:border-sky-500 focus:outline-none">
+              <option value="">All Saved Watches</option>
+            </select>
+          </div>
+          <div class="md:col-span-2">
+            <button id="inspectItemBtn" type="submit" class="w-full px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-xs font-semibold text-slate-950 transition-colors">Inspect Item</button>
+          </div>
+        </form>
+
+        <div id="inspectError" class="hidden rounded-lg border border-rose-800 bg-rose-950/60 px-3.5 py-2.5 text-xs text-rose-200"></div>
+        <div id="inspectResult" class="hidden space-y-4"></div>
+      </div>
+
+      <!-- 2. Searchable Item Evaluation Audit Log -->
+      <div class="bg-[#111827] border border-slate-800 rounded-xl p-5 sm:p-6 space-y-4">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-3 border-b border-slate-800">
+          <div>
+            <h2 class="text-base font-semibold text-white tracking-tight">Item Evaluation Audit Log</h2>
+            <p class="text-xs text-slate-400 mt-0.5">Search by item number, title keyword, watch, or outcome to see why a listing was excluded, already seen, or alerted (last 500 items in memory).</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 shrink-0">
+            <label class="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer select-none mr-1">
+              <input id="auditAutoRefresh" type="checkbox" checked class="rounded border-slate-700 bg-[#0B0F17] text-sky-500 focus:ring-sky-500" />
+              <span>Auto-refresh (8s)</span>
+            </label>
+            <button id="auditRefreshBtn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-700 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors">Refresh</button>
+            <button id="auditClearBtn" type="button" class="px-3 py-1.5 rounded-lg border border-rose-900/70 text-xs font-medium text-rose-300 hover:bg-rose-950/60 transition-colors">Clear</button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-12 gap-3">
+          <div class="md:col-span-6">
+            <input id="auditSearchInput" type="search" placeholder="Filter by item number (e.g. 820436520873), title, reason, or watch..." class="w-full rounded-lg bg-[#0B0F17] border border-slate-700 px-3 py-2 text-xs text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none" />
+          </div>
+          <div class="md:col-span-3">
+            <select id="auditWatchFilter" class="w-full rounded-lg bg-[#0B0F17] border border-slate-700 px-3 py-2 text-xs text-slate-100 focus:border-sky-500 focus:outline-none">
+              <option value="">All Watches</option>
+            </select>
+          </div>
+          <div class="md:col-span-3 flex items-center justify-end text-xs font-mono tabular-nums text-slate-400">
+            <span id="auditCount">0 shown</span>
+          </div>
+        </div>
+
+        <div id="auditOutcomeBar" class="flex flex-wrap items-center gap-1.5 text-xs">
+          <button type="button" data-outcome="ALL" class="audit-outcome-btn px-2.5 py-1 rounded-md border border-sky-500 bg-sky-500/15 text-sky-300 font-medium">All</button>
+          <button type="button" data-outcome="excluded" class="audit-outcome-btn px-2.5 py-1 rounded-md border border-slate-700 text-slate-300 hover:bg-slate-800">Excluded</button>
+          <button type="button" data-outcome="alerted" class="audit-outcome-btn px-2.5 py-1 rounded-md border border-slate-700 text-slate-300 hover:bg-slate-800">Alerted</button>
+          <button type="button" data-outcome="seen" class="audit-outcome-btn px-2.5 py-1 rounded-md border border-slate-700 text-slate-300 hover:bg-slate-800">Already Seen</button>
+          <button type="button" data-outcome="seeded" class="audit-outcome-btn px-2.5 py-1 rounded-md border border-slate-700 text-slate-300 hover:bg-slate-800">Seeded</button>
+          <button type="button" data-outcome="preview_shown" class="audit-outcome-btn px-2.5 py-1 rounded-md border border-slate-700 text-slate-300 hover:bg-slate-800">Preview</button>
+          <button type="button" data-outcome="alert_failed" class="audit-outcome-btn px-2.5 py-1 rounded-md border border-slate-700 text-slate-300 hover:bg-slate-800">Alert Failed</button>
+        </div>
+
+        <div id="auditList" class="divide-y divide-slate-800/80 border-t border-slate-800/80">
+          <p class="text-xs text-slate-400 py-8 text-center">No item evaluations recorded yet. Run a Live Preview or wait for the next poll cycle.</p>
         </div>
       </div>
     </section>
@@ -1020,6 +1109,7 @@
       const res = await fetch('/api/watches');
       state.watches = await res.json();
       renderWatches();
+      populateTroubleshootWatchSelects();
     }
 
     async function loadMarketplaces() {
@@ -1247,24 +1337,43 @@
       profiles: [{ name: 'All Day (Default)', start_time: '00:00', end_time: '24:00', poll_interval_seconds: 60, enabled: true }],
     };
 
+    state.troubleshoot = {
+      activeTab: 'monitor',
+      outcome: 'ALL',
+      auditTimer: null,
+      searchDebounce: null,
+    };
+
     function switchTab(tab) {
+      state.troubleshoot.activeTab = tab;
       const isMonitor = tab === 'monitor';
       const isSettings = tab === 'settings';
       const isManual = tab === 'manual';
+      const isTroubleshoot = tab === 'troubleshoot';
       $('monitorView').classList.toggle('hidden', !isMonitor);
       $('settingsView').classList.toggle('hidden', !isSettings);
       $('manualView').classList.toggle('hidden', !isManual);
+      $('troubleshootView').classList.toggle('hidden', !isTroubleshoot);
       const activeCls = 'py-4 border-b-2 border-sky-500 text-white transition-colors whitespace-nowrap';
       const idleCls = 'py-4 border-b-2 border-transparent text-slate-400 hover:text-slate-100 transition-colors whitespace-nowrap';
       $('navMonitorBtn').className = isMonitor ? activeCls : idleCls;
       $('navSettingsBtn').className = isSettings ? activeCls : idleCls;
       $('navManualBtn').className = isManual ? activeCls : idleCls;
+      $('navTroubleshootBtn').className = isTroubleshoot ? activeCls : idleCls;
       if (isSettings) renderSettingsView();
+      if (isTroubleshoot) {
+        populateTroubleshootWatchSelects();
+        fetchTroubleshootAudit();
+        syncAuditAutoRefresh();
+      } else {
+        stopAuditAutoRefresh();
+      }
     }
 
     $('navMonitorBtn').addEventListener('click', () => switchTab('monitor'));
     $('navSettingsBtn').addEventListener('click', () => switchTab('settings'));
     $('navManualBtn').addEventListener('click', () => switchTab('manual'));
+    $('navTroubleshootBtn').addEventListener('click', () => switchTab('troubleshoot'));
 
     function parseHHMM(hhmm) {
       const s = String(hhmm || '').trim();
@@ -1318,7 +1427,29 @@
       const kwWatches = enabled.filter((w) => (w.query || '').trim() || (w.aliases || '').trim());
       let kwCalls = kwWatches.length;
       if (state.settings.batch_same_marketplace) {
-        kwCalls = new Set(kwWatches.map((w) => w.marketplace_id || 'EBAY_GB')).size;
+        const byMp = new Map();
+        for (const w of kwWatches) {
+          const mp = w.marketplace_id || 'EBAY_GB';
+          if (!byMp.has(mp)) byMp.set(mp, []);
+          byMp.get(mp).push(w);
+        }
+        kwCalls = 0;
+        for (const list of byMp.values()) {
+          // Each watch contributes ~1-8 OR terms; eBay enforces max 20 terms / 320 chars per batch call
+          let curTerms = 0;
+          let chunks = 0;
+          for (const w of list) {
+            const aliasesCount = (w.aliases || '').split(',').map((s) => s.trim()).filter(Boolean).length;
+            const estTerms = (w.query ? (w.enable_typo_search ? 8 : 1) : 0) + aliasesCount;
+            if (chunks === 0 || curTerms + estTerms > 20) {
+              chunks += 1;
+              curTerms = estTerms;
+            } else {
+              curTerms += estTerms;
+            }
+          }
+          kwCalls += Math.max(1, chunks);
+        }
       } else if (state.settings.merge_normal_and_typo === false) {
         kwCalls = enabled.reduce((sum, w) => {
           const hasQ = Boolean((w.query || '').trim());
@@ -1563,6 +1694,329 @@
         btn.disabled = false;
         btn.textContent = 'Save Settings';
       }
+    });
+
+    // --- Troubleshoot: Live Item Inspector & Searchable Item Evaluation Audit Log ---
+    function populateTroubleshootWatchSelects() {
+      const inspectSel = $('inspectWatchSelect');
+      const auditSel = $('auditWatchFilter');
+      if (!inspectSel || !auditSel) return;
+      const prevInspect = inspectSel.value;
+      const prevAudit = auditSel.value;
+      const optionsHtml = state.watches.map((w) =>
+        `<option value="${Number(w.id)}">#${Number(w.id)} ${escapeHtml(w.name)} (${escapeHtml(w.marketplace_id)})${w.enabled ? '' : ' [Paused]'}</option>`
+      ).join('');
+      inspectSel.innerHTML = `<option value="">All Saved Watches (${state.watches.length})</option>${optionsHtml}`;
+      auditSel.innerHTML = `<option value="">All Watches</option>${optionsHtml}`;
+      if ([...inspectSel.options].some((o) => o.value === prevInspect)) inspectSel.value = prevInspect;
+      if ([...auditSel.options].some((o) => o.value === prevAudit)) auditSel.value = prevAudit;
+    }
+
+    function outcomeBadgeHtml(outcome) {
+      const styles = {
+        excluded: 'bg-rose-950/70 text-rose-300 border-rose-800/80',
+        alerted: 'bg-emerald-950/70 text-emerald-300 border-emerald-800/80',
+        seen: 'bg-slate-800 text-slate-300 border-slate-700',
+        seeded: 'bg-sky-950/70 text-sky-300 border-sky-800/80',
+        preview_shown: 'bg-indigo-950/70 text-indigo-300 border-indigo-800/80',
+        alert_failed: 'bg-amber-950/70 text-amber-300 border-amber-800/80',
+      };
+      const labels = {
+        excluded: 'Excluded',
+        alerted: 'Alerted',
+        seen: 'Already Seen',
+        seeded: 'Seeded',
+        preview_shown: 'Preview',
+        alert_failed: 'Alert Failed',
+      };
+      const cls = styles[outcome] || 'bg-slate-800 text-slate-300 border-slate-700';
+      const label = labels[outcome] || String(outcome || 'Unknown');
+      return `<span class="inline-flex items-center px-2 py-0.5 rounded border text-[11px] font-semibold ${cls}">${escapeHtml(label)}</span>`;
+    }
+
+    function verdictBadgeHtml(verdict) {
+      const styles = {
+        would_alert: 'bg-emerald-950/80 text-emerald-300 border-emerald-700/80',
+        excluded: 'bg-rose-950/80 text-rose-300 border-rose-700/80',
+        already_seen: 'bg-slate-800 text-slate-300 border-slate-700',
+        paused: 'bg-amber-950/80 text-amber-300 border-amber-700/80',
+      };
+      const labels = {
+        would_alert: 'WOULD ALERT',
+        excluded: 'EXCLUDED',
+        already_seen: 'ALREADY SEEN',
+        paused: 'WATCH PAUSED',
+      };
+      const cls = styles[verdict] || 'bg-slate-800 text-slate-300 border-slate-700';
+      const label = labels[verdict] || String(verdict || '');
+      return `<span class="inline-flex items-center px-2 py-0.5 rounded border text-[11px] font-mono font-semibold ${cls}">${escapeHtml(label)}</span>`;
+    }
+
+    function checkStatusHtml(status) {
+      if (status === 'pass') return '<span class="font-mono text-[11px] font-semibold text-emerald-400">PASS</span>';
+      if (status === 'fail') return '<span class="font-mono text-[11px] font-semibold text-rose-400">FAIL</span>';
+      if (status === 'warn') return '<span class="font-mono text-[11px] font-semibold text-amber-300">WARN</span>';
+      return '<span class="font-mono text-[11px] font-semibold text-slate-400">INFO</span>';
+    }
+
+    function renderInspectResult(data) {
+      const container = $('inspectResult');
+      container.classList.remove('hidden');
+
+      const parts = [];
+      parts.push(`
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs bg-[#0B0F17] border border-slate-800 rounded-lg px-3.5 py-2.5">
+          <div><span class="text-slate-400">Legacy ID:</span> <span class="font-mono text-sky-300 font-semibold">${escapeHtml(data.legacy_item_id || '—')}</span></div>
+          <div><span class="text-slate-400">RESTful ID:</span> <span class="font-mono text-slate-200">${escapeHtml(data.restful_item_id || '—')}</span></div>
+          <div><span class="text-slate-400">eBay Lookup:</span> <span class="font-mono ${data.ebay_lookup_status === 'found' ? 'text-emerald-400' : 'text-amber-300'}">${escapeHtml(data.ebay_lookup_status || 'unknown')}</span></div>
+        </div>
+      `);
+
+      if (data.ebay_lookup_error) {
+        parts.push(`
+          <div class="rounded-lg border border-amber-800/80 bg-amber-950/40 px-3.5 py-2.5 text-xs text-amber-200">
+            ${escapeHtml(data.ebay_lookup_error)}
+          </div>
+        `);
+      }
+
+      if (data.item) {
+        const it = data.item;
+        const href = safeUrl(it.itemWebUrl) || '#';
+        const thumb = safeUrl(it.thumbnail);
+        const symbol = it.symbol || Object.values(state.marketplaceMap).find((m) => m.currency === it.currency)?.symbol || '';
+        const priceStr = (it.price != null && it.price !== '') ? `${symbol}${it.price} ${it.currency || ''}`.trim() : 'Price N/A';
+        const listedStr = formatListingDate(it.itemCreationDate);
+        const cats = (it.categoryIds || []).join(', ') || 'None reported';
+        const opts = (it.buyingOptions || []).join(' / ') || 'None';
+        const thumbHtml = thumb
+          ? `<img src="${escapeHtml(thumb)}" alt="" referrerpolicy="no-referrer" class="w-16 h-16 rounded-lg object-cover bg-slate-900 shrink-0" onerror="this.style.display='none'" />`
+          : `<div class="w-16 h-16 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-center text-[10px] font-mono text-slate-500 shrink-0">NO IMG</div>`;
+
+        parts.push(`
+          <div class="flex gap-3.5 p-3.5 rounded-lg bg-[#0B0F17] border border-slate-800">
+            ${thumbHtml}
+            <div class="min-w-0 flex-1 space-y-1.5">
+              <div class="flex items-start justify-between gap-3">
+                <a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" class="text-sm font-semibold text-white hover:text-sky-400">${escapeHtml(it.title)}</a>
+                <span class="font-mono tabular-nums text-sm font-semibold text-white whitespace-nowrap">${escapeHtml(priceStr)}</span>
+              </div>
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
+                ${listedStr ? `<span class="font-mono text-slate-300">Listed ${escapeHtml(listedStr)}</span>` : ''}
+                <span>Options: <strong class="text-slate-200">${escapeHtml(opts)}</strong></span>
+                <span>Condition: <strong class="text-slate-200">${escapeHtml(it.condition || 'N/A')}</strong>${it.conditionId ? ` (<code class="font-mono">${escapeHtml(it.conditionId)}</code>)` : ''}</span>
+                <span>Categories: <code class="font-mono text-sky-300">${escapeHtml(cats)}</code></span>
+                ${it.sellerUsername ? `<span>Seller: <span class="text-slate-200">${escapeHtml(it.sellerUsername)}</span></span>` : ''}
+              </div>
+            </div>
+          </div>
+        `);
+      }
+
+      const diagnoses = data.watch_diagnoses || [];
+      if (diagnoses.length) {
+        parts.push(`<div class="space-y-3">`);
+        for (const diag of diagnoses) {
+          const checksHtml = (diag.checks || []).map((chk) => `
+            <div class="grid grid-cols-12 gap-2 py-1.5 text-xs items-start">
+              <div class="col-span-3 sm:col-span-2">${checkStatusHtml(chk.status)}</div>
+              <div class="col-span-9 sm:col-span-3 font-medium text-slate-200">${escapeHtml(chk.rule)}</div>
+              <div class="col-span-12 sm:col-span-7 text-slate-400">${escapeHtml(chk.detail)}</div>
+            </div>
+          `).join('');
+          parts.push(`
+            <div class="rounded-lg bg-[#0B0F17] border border-slate-800 p-4 space-y-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800/80">
+                <div class="flex flex-wrap items-center gap-2 min-w-0">
+                  <span class="text-sm font-semibold text-white">#${Number(diag.watch_id)} ${escapeHtml(diag.watch_name)}</span>
+                  <span class="text-xs font-mono text-slate-400">${escapeHtml(diag.marketplace_id)}</span>
+                </div>
+                ${verdictBadgeHtml(diag.verdict)}
+              </div>
+              <p class="text-xs text-slate-200">${escapeHtml(diag.summary)}</p>
+              <div class="divide-y divide-slate-800/60 border-t border-slate-800/60 pt-1">${checksHtml}</div>
+            </div>
+          `);
+        }
+        parts.push(`</div>`);
+      }
+
+      const matches = data.audit_matches || [];
+      if (matches.length) {
+        parts.push(`
+          <div class="rounded-lg bg-[#0B0F17] border border-slate-800 p-4 space-y-2">
+            <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-400">Matching Entries in Recent Audit Log (${matches.length})</h3>
+            <div class="divide-y divide-slate-800/70">
+              ${matches.map((m) => `
+                <div class="py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div class="flex flex-wrap items-center gap-2 min-w-0">
+                    ${outcomeBadgeHtml(m.outcome)}
+                    <span class="font-medium text-white">${escapeHtml(m.watch_name)}</span>
+                    <span class="text-slate-400">${escapeHtml(m.reason)}</span>
+                  </div>
+                  <span class="font-mono text-[11px] text-slate-500">${escapeHtml((m.timestamp || '').replace('T', ' ').replace('Z', ' UTC'))}</span>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        `);
+      }
+
+      container.innerHTML = parts.join('');
+    }
+
+    async function runInspectItem(rawInput, watchIdVal) {
+      const trimmed = String(rawInput || '').trim();
+      if (!trimmed) return;
+      $('inspectError').classList.add('hidden');
+      const btn = $('inspectItemBtn');
+      btn.disabled = true;
+      btn.textContent = 'Inspecting...';
+      try {
+        const res = await fetch('/api/troubleshoot/inspect-item', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            item_input: trimmed,
+            watch_id: watchIdVal ? Number(watchIdVal) : null,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || 'Could not inspect item.');
+        }
+        renderInspectResult(data);
+      } catch (err) {
+        $('inspectError').textContent = err.message || 'Item inspection failed.';
+        $('inspectError').classList.remove('hidden');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Inspect Item';
+      }
+    }
+
+    $('inspectItemForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      runInspectItem($('inspectItemInput').value, $('inspectWatchSelect').value);
+    });
+
+    function renderAuditEntries(data) {
+      const entries = data.entries || [];
+      $('auditCount').textContent = `${data.filtered_total ?? entries.length} matching / ${data.total ?? entries.length} stored`;
+      if (!entries.length) {
+        $('auditList').innerHTML = '<p class="text-xs text-slate-400 py-8 text-center">No matching item evaluation events found.</p>';
+        return;
+      }
+
+      $('auditList').innerHTML = entries.map((e) => {
+        const href = safeUrl(e.item_web_url);
+        const symbol = Object.values(state.marketplaceMap).find((m) => m.currency === e.currency)?.symbol || '';
+        const priceStr = (e.price != null && e.price !== '') ? `${symbol}${e.price} ${e.currency || ''}`.trim() : '';
+        const ts = String(e.timestamp || '').replace('T', ' ').replace('Z', '');
+        const inspectId = e.legacy_item_id || e.item_id || '';
+        const cats = (e.category_ids || []).length ? `Cats: ${e.category_ids.join(', ')}` : '';
+        const opts = (e.buying_options || []).length ? e.buying_options.join('/') : '';
+        return `
+          <div class="py-3 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2.5 text-xs">
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                ${outcomeBadgeHtml(e.outcome)}
+                <span class="font-semibold text-white">${escapeHtml(e.watch_name)}</span>
+                <span class="font-mono text-slate-400">${escapeHtml(e.marketplace_id)}</span>
+                <span class="font-mono text-sky-300">#${escapeHtml(inspectId)}</span>
+                ${priceStr ? `<span class="font-mono tabular-nums text-slate-200">${escapeHtml(priceStr)}</span>` : ''}
+                ${e.match_source && e.match_source !== 'None' ? `<span class="text-slate-400">${escapeHtml(e.match_source)}</span>` : ''}
+              </div>
+              <div class="text-slate-200 break-words">
+                ${href
+                  ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" class="hover:text-sky-400">${escapeHtml(e.title)}</a>`
+                  : escapeHtml(e.title)}
+              </div>
+              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-slate-400">
+                <span class="${e.outcome === 'excluded' || e.outcome === 'alert_failed' ? 'text-rose-300' : 'text-slate-300'}">${escapeHtml(e.reason)}</span>
+                ${e.source ? `<span aria-hidden="true">·</span><span class="font-mono text-[11px] text-slate-500">${escapeHtml(e.source)}</span>` : ''}
+                ${opts ? `<span aria-hidden="true">·</span><span class="font-mono text-[11px] text-slate-500">${escapeHtml(opts)}</span>` : ''}
+                ${cats ? `<span aria-hidden="true">·</span><span class="font-mono text-[11px] text-slate-500">${escapeHtml(cats)}</span>` : ''}
+              </div>
+            </div>
+            <div class="flex sm:flex-col items-center sm:items-end justify-between gap-1.5 shrink-0">
+              <span class="font-mono text-[11px] text-slate-500">${escapeHtml(ts)}</span>
+              ${inspectId ? `<button type="button" data-inspect-id="${escapeHtml(inspectId)}" data-inspect-watch="${e.watch_id != null ? Number(e.watch_id) : ''}" class="audit-inspect-btn px-2.5 py-1 rounded-md border border-slate-700 text-[11px] font-medium text-sky-300 hover:bg-slate-800">Inspect</button>` : ''}
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function fetchTroubleshootAudit() {
+      try {
+        const params = new URLSearchParams();
+        const q = $('auditSearchInput').value.trim();
+        const watchId = $('auditWatchFilter').value;
+        if (q) params.set('q', q);
+        if (watchId) params.set('watch_id', watchId);
+        if (state.troubleshoot.outcome && state.troubleshoot.outcome !== 'ALL') {
+          params.set('outcome', state.troubleshoot.outcome);
+        }
+        params.set('limit', '150');
+        const res = await fetch(`/api/troubleshoot/audit?${params.toString()}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        renderAuditEntries(data);
+      } catch (err) {
+        // Ignore transient network hiccups during background refresh
+      }
+    }
+
+    function stopAuditAutoRefresh() {
+      if (state.troubleshoot.auditTimer) {
+        clearInterval(state.troubleshoot.auditTimer);
+        state.troubleshoot.auditTimer = null;
+      }
+    }
+
+    function syncAuditAutoRefresh() {
+      stopAuditAutoRefresh();
+      if (state.troubleshoot.activeTab === 'troubleshoot' && $('auditAutoRefresh').checked) {
+        state.troubleshoot.auditTimer = setInterval(fetchTroubleshootAudit, 8000);
+      }
+    }
+
+    $('auditSearchInput').addEventListener('input', () => {
+      clearTimeout(state.troubleshoot.searchDebounce);
+      state.troubleshoot.searchDebounce = setTimeout(fetchTroubleshootAudit, 200);
+    });
+    $('auditWatchFilter').addEventListener('change', fetchTroubleshootAudit);
+    $('auditAutoRefresh').addEventListener('change', syncAuditAutoRefresh);
+    $('auditRefreshBtn').addEventListener('click', fetchTroubleshootAudit);
+    $('auditClearBtn').addEventListener('click', async () => {
+      await fetch('/api/troubleshoot/audit', { method: 'DELETE' });
+      await fetchTroubleshootAudit();
+      showToast('Item evaluation audit log cleared.', 'info');
+    });
+
+    $('auditOutcomeBar').addEventListener('click', (e) => {
+      const btn = e.target.closest('.audit-outcome-btn');
+      if (!btn) return;
+      state.troubleshoot.outcome = btn.dataset.outcome || 'ALL';
+      for (const b of $('auditOutcomeBar').querySelectorAll('.audit-outcome-btn')) {
+        const active = b.dataset.outcome === state.troubleshoot.outcome;
+        b.className = active
+          ? 'audit-outcome-btn px-2.5 py-1 rounded-md border border-sky-500 bg-sky-500/15 text-sky-300 font-medium'
+          : 'audit-outcome-btn px-2.5 py-1 rounded-md border border-slate-700 text-slate-300 hover:bg-slate-800';
+      }
+      fetchTroubleshootAudit();
+    });
+
+    $('auditList').addEventListener('click', (e) => {
+      const btn = e.target.closest('.audit-inspect-btn');
+      if (!btn) return;
+      const itemId = btn.dataset.inspectId || '';
+      const watchId = btn.dataset.inspectWatch || '';
+      $('inspectItemInput').value = itemId;
+      $('inspectWatchSelect').value = watchId;
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      runInspectItem(itemId, watchId);
     });
 
     (async function init() {
